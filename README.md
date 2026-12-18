@@ -1,0 +1,66 @@
+# gmail-rs
+
+**A fast, tiny, native Windows client for Gmail, written in Rust, made to look and work like Gmail itself.**
+
+No Electron, no browser engine, no GPU driver: one `gmail-rs.exe` that opens instantly and uses about **25 MB of RAM**, plus a **3 MB** background helper for notifications.
+
+- 📬 Gmail's layout: opens in **All Mail**, labels with colors, Inbox, Starred, Important, Sent, Drafts, Spam, Trash, search with Gmail's operators. Inbox tabs (Primary, Promotions, Social, Updates), importance markers and the "Inbox" chip are there if you want them (Settings), off by default
+- 👥 **Several accounts at once**: switch with one click on their avatars in the top bar (each shows its unread count) or with **Ctrl+1…9**
+- 🔔 **Notifications for every signed-in account**, even when the window is closed, with **Archive** and **Mark as read** buttons. Clicking one opens that message in the right account
+- ✉️ Real HTML mail: tables, images, buttons, links, quoted text folded behind "•••", dark mode that keeps newsletters readable
+- ✍️ Compose, reply, reply all and forward, with attachments, Cc/Bcc, address suggestions, autosaved drafts and **Undo send**
+- ↩️ Undo for archive, delete, spam and label changes
+- ↔️ Real right-to-left support for Hebrew and Arabic, including mixed Hebrew/English lines, in the list, messages, menus and while typing
+- ✨ Smooth motion: popups and dialogs spring in and out, buttons dip when pressed, pages slide and fade (follows Windows' "Animation effects" setting)
+- ⌨️ The Gmail keyboard shortcuts you already know (c, r, a, f, e, #, s, u, j/k, /, g then i, ? for the list)
+- 🔒 Your mail goes only between your PC and Google, through your own OAuth client
+
+`gmail-rs.exe --demo` shows made-up mail for three fake accounts (one in Hebrew) and needs no Google account.
+
+## Setup (one time)
+
+Google requires every desktop app to have its own OAuth client. It's free:
+
+1. Open [Google Cloud Console](https://console.cloud.google.com/) and create a project (or reuse the one from calendar-rs).
+2. **APIs & Services → Library**: enable the **Gmail API**.
+3. **OAuth consent screen**: choose External and add every Gmail address you want to use as a test user.
+   *Apps left in "Testing" get refresh tokens that expire after 7 days; the app then asks you to sign in again. Publishing the app avoids that. Google doesn't need to verify an app that only you use; you'll just see an "unverified app" warning when signing in.*
+4. **Credentials → Create credentials → OAuth client ID → Desktop app → Download JSON**.
+5. Put the downloaded `client_secret_….json` in `%APPDATA%\gmail-rs\`. (If calendar-rs is already set up, gmail-rs uses its client automatically.)
+
+Then click **Sign in with Google**, and **Add another account** in the avatar menu for each other account.
+
+You can also set `GMAIL_CLIENT_ID` and `GMAIL_CLIENT_SECRET` as environment variables.
+
+## Notifications
+
+Turning notifications on (Settings → Notifications, on by default) starts `gmail-rs.exe --background`, a tray helper that checks every account every 30 seconds and starts with Windows. Per account you can choose all new mail, Primary only (default), important only, or none.
+
+## Where things are
+
+| | |
+|---|---|
+| Settings, accounts list | `%APPDATA%\gmail-rs\settings.json` |
+| Sign-in tokens | Windows Credential Manager, `gmail-rs` |
+| Cached labels, first All Mail page, images | `%LOCALAPPDATA%\gmail-rs\cache` |
+
+## Build
+
+Needs Rust (the repo pins the MSVC toolchain) and Visual Studio's C++ build tools.
+
+```powershell
+./build.ps1          # target\release\gmail-rs.exe
+```
+
+The background helper locks the exe; quit it from its tray icon (or stop `gmail-rs.exe --background`) before rebuilding.
+
+## License and disclaimer
+
+MIT licensed, see [LICENSE](LICENSE).
+
+gmail-rs is an independent, unofficial project. It is not made, endorsed or supported by
+Google LLC. Google and Gmail are trademarks of Google LLC and are used here only to describe
+what the app works with. The app uses Google's public APIs; using them is subject to the
+[Google APIs Terms of Service](https://developers.google.com/terms) and the
+[Google API Services User Data Policy](https://developers.google.com/terms/api-services-user-data-policy)
+for the OAuth client you create. The icon and all code are original.
