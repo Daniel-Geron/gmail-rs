@@ -392,34 +392,49 @@ fn line_runs(line: &str, rtl: bool) -> Vec<(std::ops::Range<usize>, bool)> {
 ///
 /// `boxes` (if given) receives, per row, each logical character's (left, width) in row coordinates,
 /// so selections can be painted where the characters really are.
-fn edit_galley(ui: &egui::Ui, text: &str, font: FontId, color: Color32, width: f32, multiline: bool, mut boxes: Option<&mut Vec<Vec<(f32, f32)>>>) -> Arc<Galley> {
+///
+/// `styles`: one format per character (bold, links…), or empty for all the same.
+fn edit_galley(ui: &egui::Ui, text: &str, font: FontId, color: Color32, width: f32, multiline: bool, styles: &[TextFormat], mut boxes: Option<&mut Vec<Vec<(f32, f32)>>>) -> Arc<Galley> {
     let fmt = TextFormat::simple(font.clone(), color);
+    let style = |i: usize| styles.get(i).unwrap_or(&fmt);
     if !has_rtl(text) {
-        let mut job = LayoutJob::single_section(text.to_owned(), fmt);
+        let mut job = if styles.is_empty() {
+            LayoutJob::single_section(text.to_owned(), fmt)
+        } else {
+            let mut job = LayoutJob::default();
+            for (f, s) in same_style(text, 0, &style) {
+                push(&mut job, s, f);
+            }
+            job
+        };
         job.wrap.max_width = if multiline { width } else { f32::INFINITY };
         job.keep_trailing_whitespace = true;
         return ui.fonts_mut(|f| f.layout_job(job));
     }
     let width = if width.is_finite() && width > 1.0 { width } else { 0.0 };
-    let measure = |s: &str| -> f32 {
-        if s.is_empty() { 0.0 } else { ui.fonts_mut(|f| f.layout_no_wrap(s.to_owned(), font.clone(), color)).size().x }
+    // `first`: where `s` starts in the whole text, in characters
+    let measure = |s: &str, first: usize| -> f32 {
+        same_style(s, first, &style).into_iter().map(|(f, s)| ui.fonts_mut(|x| x.layout_no_wrap(s.to_owned(), f.font_id.clone(), color)).size().x).sum()
     };
 
     // logical rows: (text, ends with '\n', right-to-left paragraph)
     let text_rtl = starts_rtl(text);
     let paras: Vec<&str> = text.split('\n').collect();
     let mut rows: Vec<(String, bool, bool)> = vec![];
+    let mut para_at = 0;
     for (pi, para) in paras.iter().enumerate() {
         let strong = para.chars().any(|c| is_rtl_char(c) || c.is_alphabetic());
         let rtl = if strong { starts_rtl(para) } else { text_rtl };
         let mut pieces: Vec<String> = vec![];
         if multiline && width > 0.0 {
             let mut cur = String::new();
+            let mut at = para_at;
             for tok in para.split_inclusive(' ') {
                 let cand = format!("{cur}{tok}");
-                if cur.is_empty() || measure(cand.trim_end()) <= width {
+                if cur.is_empty() || measure(cand.trim_end(), at) <= width {
                     cur = cand;
                 } else {
+                    at += cur.chars().count();
                     pieces.push(std::mem::replace(&mut cur, tok.to_string()));
                 }
             }
@@ -427,6 +442,7 @@ fn edit_galley(ui: &egui::Ui, text: &str, font: FontId, color: Color32, width: f
         } else {
             pieces.push(para.to_string());
         }
+        para_at += para.chars().count() + 1;
         let n = pieces.len();
         let last_para = pi + 1 == paras.len();
         for (k, p) in pieces.into_iter().enumerate() {
@@ -436,18 +452,30 @@ fn edit_galley(ui: &egui::Ui, text: &str, font: FontId, color: Color32, width: f
 
     let mut job = LayoutJob::default();
     let mut all_runs = vec![];
+    // where each row starts in the whole text, in characters
+    let mut row_at = vec![];
+    let mut at = 0;
+    for (t, nl, _) in &rows {
+        row_at.push(at);
+        at += t.chars().count() + usize::from(*nl);
+    }
     for (i, (t, _, rtl)) in rows.iter().enumerate() {
         if i > 0 {
             push(&mut job, "\n", &fmt);
         }
         let runs = line_runs(t, *rtl);
         for (r, is_rtl) in &runs {
-            let s = &t[r.clone()];
-            if *is_rtl && !has_rtl(s) {
-                let rev: String = s.chars().rev().map(mirror).collect();
-                push(&mut job, &rev, &fmt);
-            } else {
-                push(&mut job, s, &fmt);
+            let mut pieces = same_style(&t[r.clone()], row_at[i] + t[..r.start].chars().count(), &style);
+            if *is_rtl {
+                pieces.reverse();
+            }
+            for (f, s) in pieces {
+                if *is_rtl && !has_rtl(s) {
+                    let rev: String = s.chars().rev().map(mirror).collect();
+                    push(&mut job, &rev, f);
+                } else {
+                    push(&mut job, s, f);
+                }
             }
         }
         all_runs.push(runs);
@@ -482,11 +510,12 @@ fn edit_galley(ui: &egui::Ui, text: &str, font: FontId, color: Color32, width: f
         let mut x = 0.0;
         for (r, is_rtl) in &all_runs[i] {
             let s = &t[r.clone()];
-            let run_w = measure(s);
-            let ws: Vec<f32> = s.chars().map(|c| measure(&c.to_string())).collect();
+            let first = byte_to_char[r.start];
+            let at = row_at[i] + first;
+            let run_w = measure(s, at);
+            let ws: Vec<f32> = s.chars().enumerate().map(|(j, c)| measure(&c.to_string(), at + j)).collect();
             let sum: f32 = ws.iter().sum();
             let k = if sum > 0.0 { run_w / sum } else { 1.0 };
-            let first = byte_to_char[r.start];
             let mut acc = 0.0;
             for (j, w) in ws.iter().enumerate() {
                 let w = w * k;
@@ -532,6 +561,29 @@ fn edit_galley(ui: &egui::Ui, text: &str, font: FontId, color: Color32, width: f
     g.mesh_bounds = g.mesh_bounds.union(g.rect);
     g.job = Arc::new(LayoutJob::single_section(text.to_owned(), fmt));
     Arc::new(g)
+}
+
+/// `s` cut where the style changes. `first`: the index of its first character for `style`.
+fn same_style<'a, 'f>(s: &'a str, first: usize, style: &impl Fn(usize) -> &'f TextFormat) -> Vec<(&'f TextFormat, &'a str)> {
+    let mut out: Vec<(&TextFormat, &str)> = vec![];
+    let mut start = 0;
+    let mut cur: Option<&TextFormat> = None;
+    for (i, (b, _)) in s.char_indices().enumerate() {
+        let f = style(first + i);
+        if let Some(c) = cur {
+            if !std::ptr::eq(c, f) && c != f {
+                out.push((c, &s[start..b]));
+                start = b;
+                cur = Some(f);
+            }
+        } else {
+            cur = Some(f);
+        }
+    }
+    if let Some(c) = cur {
+        out.push((c, &s[start..]));
+    }
+    out
 }
 
 /// Cursor index (in chars) closest to `p` (galley coordinates).
@@ -620,6 +672,20 @@ pub fn text_edit(
     salt: &str,
     cfg: impl FnOnce(egui::TextEdit) -> egui::TextEdit,
 ) -> egui::Response {
+    rich_edit(ui, text, font, multiline, salt, &|_| vec![], cfg)
+}
+
+/// [`text_edit`] with a style per character: `styles` gets the text and returns one format for
+/// each of its characters (or nothing for all the same).
+pub fn rich_edit(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    font: FontId,
+    multiline: bool,
+    salt: &str,
+    styles: &dyn Fn(&str) -> Vec<TextFormat>,
+    cfg: impl FnOnce(egui::TextEdit) -> egui::TextEdit,
+) -> egui::Response {
     use egui::text::{CCursor, CCursorRange};
     let id = ui.make_persistent_id(("bidi_edit", salt));
     // Mixed text: egui's own cursor/selection logic assumes left-to-right glyph order, so we
@@ -663,9 +729,10 @@ pub fn text_edit(
             }
             let mut lay = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, w: f32| {
                 let color = ui.visuals().text_color();
-                edit_galley(ui, buf.as_str(), font.clone(), color, w, multiline, Some(&mut boxes))
+                edit_galley(ui, buf.as_str(), font.clone(), color, w, multiline, &styles(buf.as_str()), Some(&mut boxes))
             };
-            let te = if multiline { egui::TextEdit::multiline(text) } else { egui::TextEdit::singleline(text) };
+            // one-line boxes keep their text in the middle, level with the label or icon beside them
+            let te = if multiline { egui::TextEdit::multiline(text) } else { egui::TextEdit::singleline(text).align(egui::Align2::LEFT_CENTER) };
             cfg(te.id(id).font(font.clone()).layouter(&mut lay)).show(ui)
         })
         .inner;

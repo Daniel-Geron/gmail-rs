@@ -1,7 +1,7 @@
 //! Minimal native runner: winit window + egui-winit input + CPU rendering via softbuffer (GDI).
 //! Replaces eframe so that no OpenGL/Direct3D driver gets loaded into the process.
 
-use crate::raster::{self, Target, Textures};
+use crate::raster::{self, Textures};
 use egui::{ViewportBuilder, ViewportId};
 use std::num::NonZeroU32;
 use std::rc::Rc;
@@ -184,6 +184,7 @@ impl<A: App, F: FnOnce(&egui::Context) -> A> Runner<A, F> {
         }
         raw.viewports.insert(ViewportId::ROOT, gfx.info.clone());
 
+        let t_ui = Instant::now();
         let mut full = self.ctx.run_ui(raw, |ui| {
             app.logic(ui.ctx());
             app.ui(ui);
@@ -209,15 +210,17 @@ impl<A: App, F: FnOnce(&egui::Context) -> A> Runner<A, F> {
             }
         }
 
+        let ui_time = t_ui.elapsed();
         let t0 = Instant::now();
+        let mut tess_time = Duration::ZERO;
         let size = window.inner_size();
         if let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) {
+            let tt = Instant::now();
             let prims = self.ctx.tessellate(full.shapes, full.pixels_per_point);
+            tess_time = tt.elapsed();
             if gfx.surface.resize(w, h).is_ok() {
                 if let Ok(mut buf) = gfx.surface.buffer_mut() {
-                    let mut target = Target { buf: &mut buf, w: size.width as usize, h: size.height as usize };
-                    raster::clear(&mut target, self.clear_color);
-                    raster::paint(&mut target, &self.textures, &prims, full.pixels_per_point);
+                    raster::paint_frame(&mut buf, size.width as usize, size.height as usize, self.clear_color, &self.textures, &prims, full.pixels_per_point);
                     let _ = buf.present();
                 }
             }
@@ -226,7 +229,7 @@ impl<A: App, F: FnOnce(&egui::Context) -> A> Runner<A, F> {
         if std::env::var_os("GM_TRACE").is_some() {
             use std::io::Write;
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(crate::config::data_dir().join("trace.log")) {
-                let _ = writeln!(f, "{}x{} raster+present {:?}", size.width, size.height, t0.elapsed());
+                let _ = writeln!(f, "{}x{} ui {:?} tess {:?} raster+present {:?}", size.width, size.height, ui_time, tess_time, t0.elapsed() - tess_time);
             }
         }
         for id in &full.textures_delta.free {
@@ -292,6 +295,8 @@ impl<A: App, F: FnOnce(&egui::Context) -> A> ApplicationHandler<UserEvent> for R
             }
             WindowEvent::CloseRequested => {
                 save_placement(&gfx.window);
+                // gone at once for the user, even if something still has to be sent or saved
+                gfx.window.set_visible(false);
                 if let Some(app) = self.app.as_mut() {
                     app.on_exit();
                 }

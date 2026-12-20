@@ -55,6 +55,10 @@ impl App {
         };
         let labels = self.acct().map(|a| a.labels.clone()).unwrap_or_default();
         egui::ScrollArea::vertical().id_salt(("reader", &open)).auto_shrink([false, false]).show(ui, |ui| {
+            let by = std::mem::take(&mut self.reader_scroll);
+            if by != 0.0 {
+                ui.scroll_with_delta(vec2(0.0, -by));
+            }
             ui.add_space(8.0);
             // subject line with label chips
             ui.horizontal_wrapped(|ui| {
@@ -296,7 +300,7 @@ impl App {
                 self.expanded.insert(m.id.clone());
             }
             if !expanded {
-                crate::widgets::hline(ui, if pal.dark { hex(0x2b2b2b) } else { hex(0xeceff1) });
+                crate::widgets::hline(ui, crate::theme::mix(pal.panel, pal.line, 0.55));
                 return;
             }
             // body
@@ -316,7 +320,7 @@ impl App {
             self.attachments_ui(ui, m);
             ui.add_space(12.0);
             if !last {
-                crate::widgets::hline(ui, if pal.dark { hex(0x2b2b2b) } else { hex(0xeceff1) });
+                crate::widgets::hline(ui, crate::theme::mix(pal.panel, pal.line, 0.55));
             }
         });
     }
@@ -463,7 +467,7 @@ impl App {
             ui.spacing_mut().item_spacing = vec2(12.0, 12.0);
             for (idx, a) in atts {
                 let (r, resp) = ui.allocate_exact_size(vec2(180.0, 120.0), Sense::click());
-                ui.painter().rect_filled(r, CornerRadius::same(8), if pal.dark { hex(0x2d2e30) } else { hex(0xf1f3f4) });
+                ui.painter().rect_filled(r, CornerRadius::same(8), pal.hover);
                 ui.painter().rect_stroke(r, CornerRadius::same(8), Stroke::new(1.0, pal.line), egui::StrokeKind::Inside);
                 let is_img = a.mime.starts_with("image/");
                 let mut drew = false;
@@ -504,7 +508,7 @@ impl App {
                 }
                 // name strip
                 let strip = Rect::from_min_max(pos2(r.left(), r.bottom() - 36.0), r.max);
-                ui.painter().rect_filled(strip, CornerRadius { nw: 0, ne: 0, sw: 8, se: 8 }, if pal.dark { hex(0x3c3c3c) } else { Color32::WHITE });
+                ui.painter().rect_filled(strip, CornerRadius { nw: 0, ne: 0, sw: 8, se: 8 }, if pal.dark { pal.chip } else { pal.panel });
                 let mut job = egui::text::LayoutJob::simple_singleline(a.filename.clone(), font(12.0), pal.text);
                 job.wrap = egui::text::TextWrapping::truncate_at_width(160.0);
                 let g = crate::bidi::layout(ui.painter(), job);

@@ -35,6 +35,12 @@ pub enum Act {
     Page(i32),
     Refresh,
     Reply(String, Kind),
+    /// open a conversation and answer its last message
+    OpenReply(String, Kind),
+    /// take out of the inbox
+    Archive(Vec<String>),
+    /// send the message being written with this id (it was checked already)
+    SendNow(u64),
     EditDraft(String),
     SignIn,
     SignOut(usize),
@@ -58,6 +64,9 @@ pub enum UndoKind {
     Labels { acct: String, ids: Vec<String>, add: Vec<String>, remove: Vec<String>, folder: Folder, rows: Vec<(usize, ThreadSummary)> },
     Untrash { acct: String, ids: Vec<String>, folder: Folder, rows: Vec<(usize, ThreadSummary)> },
     Send(u64),
+    Discard(Box<Compose>),
+    /// the same change in several accounts (from the combined inbox)
+    Many(Vec<UndoKind>),
 }
 
 pub struct Toast {
@@ -78,7 +87,9 @@ pub struct PendingSend {
 pub enum Popup {
     Labels { ids: Vec<String>, filter: String, checked: HashMap<String, bool>, mv: bool },
     NewLabel { name: String, apply: Vec<String> },
-    Confirm { text: String, act: Act },
+    Confirm { text: String, ok: String, act: Act },
+    /// the link dialog of the message being written with this id
+    Link { compose: u64, sel: (usize, usize), text: String, url: String, first: bool },
     Help,
 }
 
@@ -96,6 +107,21 @@ pub struct App {
     pub selected: HashSet<String>,
     pub all_matching: bool,
     pub cursor: Option<usize>,
+    /// scroll the list so the cursor's row can be seen
+    pub show_cursor: bool,
+    /// where Shift+click selects from
+    pub anchor: Option<usize>,
+    /// how far the open conversation should scroll (arrow and page keys)
+    pub reader_scroll: f32,
+    /// ... and the list
+    pub list_scroll: f32,
+    /// the combined inbox: the page shown, which account each row is from, and the account to
+    /// go back to when a conversation opened from it is closed
+    pub merged: List,
+    pub merged_from: Vec<usize>,
+    pub home_cur: usize,
+    /// answer this conversation's last message once it's loaded
+    pub reply_when_open: Option<(String, Kind)>,
     pub search: String,
     pub focus_search: bool,
     pub images: Images,
@@ -141,7 +167,6 @@ impl App {
     pub fn new(ctx: &egui::Context) -> App {
         let demo = std::env::args().any(|a| a == "--demo");
         theme::setup_fonts(ctx);
-        theme::setup_style(ctx);
         crate::images::prune_cache();
         let mut s = Settings::load();
         if demo {
@@ -151,6 +176,13 @@ impl App {
                 s.theme = if t == "dark" { ThemePref::Dark } else { ThemePref::Light };
             }
         }
+        if demo {
+            if let Ok(c) = std::env::var("GM_DEMO_COLORS") {
+                s.colors = c;
+            }
+        }
+        theme::setup_style(ctx, &s.colors);
+        ctx.set_zoom_factor(if s.zoom.is_finite() { s.zoom.clamp(0.5, 3.0) } else { 1.0 });
         ctx.set_theme(match s.theme {
             ThemePref::System => egui::ThemePreference::System,
             ThemePref::Light => egui::ThemePreference::Light,
@@ -176,7 +208,7 @@ impl App {
         let cur = accts.iter().position(|a| a.info.email == s.active).unwrap_or(0);
         let mut app = App {
             ctx: ctx.clone(),
-            pal: theme::pal(false),
+            pal: theme::pal(false, "default"),
             demo,
             client,
             hub: Hub::new(ctx),
@@ -187,6 +219,14 @@ impl App {
             selected: HashSet::new(),
             all_matching: false,
             cursor: None,
+            show_cursor: false,
+            anchor: None,
+            reader_scroll: 0.0,
+            list_scroll: 0.0,
+            merged: List::default(),
+            merged_from: vec![],
+            home_cur: cur,
+            reply_when_open: None,
             search: String::new(),
             focus_search: false,
             images: Images::new(ctx),
@@ -222,7 +262,7 @@ impl App {
             drag_label: None,
             s,
         };
-        if !app.demo && !app.accts.is_empty() {
+        if cfg!(not(test)) && !app.demo && !app.accts.is_empty() {
             if app.s.notifications {
                 crate::notify::set_autostart(true);
                 crate::notify::start_agent();
@@ -252,6 +292,36 @@ impl App {
         if std::env::var_os("GM_TEST_ACCOUNTS").is_some() {
             app.account_menu = true;
         }
+        // messages that weren't saved or sent when the app last closed
+        let left = crate::compose::keep::load();
+        let n = left.len();
+        for mut c in left {
+            if app.idx_of(&c.from.email).is_none() {
+                continue; // that account is signed out; it stays on disk for when it's back
+            }
+            c.id = app.next_id;
+            app.next_id += 1;
+            c.inline = false;
+            c.closing = false;
+            c.saving = false;
+            c.minimized = n > 2;
+            c.focus = 0;
+            c.saved_note = "Restored".into();
+            c.kept = true;
+            c.dirty_since = Some(0.0);
+            let id = c.id;
+            app.composes.push(c);
+            app.fetch_missing(id);
+        }
+        match app.composes.len() {
+            0 => {}
+            1 => {
+                app.toast("A message wasn't sent or saved last time. Here it is again.", None);
+            }
+            n => {
+                app.toast(format!("{n} messages weren't sent or saved last time. Here they are again."), None);
+            }
+        }
         app.check_open_request();
         app
     }
@@ -273,6 +343,9 @@ impl App {
     }
 
     pub fn list(&self) -> Option<&List> {
+        if self.folder.is_unified() {
+            return Some(&self.merged);
+        }
         self.acct()?.lists.get(&self.folder)
     }
 
@@ -299,6 +372,14 @@ impl App {
             return;
         }
         let Some(api) = a.api.clone() else { return };
+        // pick up a new name or profile picture: at start, then every few hours
+        let t = now(&self.ctx);
+        if a.profile_checked == 0.0 || t - a.profile_checked > 6.0 * 3600.0 {
+            self.accts[idx].profile_checked = t;
+            let (api, e) = (api.clone(), email.clone());
+            self.hub.run(move || Ev::Profile { acct: e, res: api.token().and_then(|tok| crate::auth::user_info(&tok)) });
+        }
+        let a = &self.accts[idx];
         let tabs = self.s.tabs(&email);
         let e = email.clone();
         self.hub.run(move || Ev::Labels(e, api.labels()));
@@ -322,12 +403,22 @@ impl App {
 
     /// Loads (or reloads) a page of the current folder.
     pub fn load_list(&mut self, page: usize, quiet: bool) {
+        if self.folder.is_unified() {
+            for i in 0..self.accts.len() {
+                self.load_list_of(i, 0, quiet);
+            }
+            return;
+        }
+        self.load_list_of(self.cur, page, quiet);
+    }
+
+    /// ... in one account.
+    fn load_list_of(&mut self, cur: usize, page: usize, quiet: bool) {
         let folder = self.folder.clone();
-        let tabs = self.tabs_on();
         let size = self.s.page_size.clamp(10, 100);
         let demo = self.demo;
-        let cur = self.cur;
-        let Some(a) = self.accts.get_mut(self.cur) else { return };
+        let Some(a) = self.accts.get_mut(cur) else { return };
+        let tabs = self.s.tabs(&a.info.email) && !folder.is_unified();
         let email = a.info.email.clone();
         let list = a.lists.entry(folder.clone()).or_default();
         list.seq += 1;
@@ -345,7 +436,11 @@ impl App {
             self.hub.send_now(Ev::List { acct: email, folder, page, seq, res: Ok((t, None, n)) });
             return;
         }
-        let Some(api) = a.api.clone() else { return };
+        let Some(api) = a.api.clone() else {
+            list.loading = false;
+            list.error = Some(auth::REAUTH.into());
+            return;
+        };
         let token = list.tokens.get(page).cloned().flatten();
         self.hub.run(move || {
             let (labels, q) = folder.query(tabs);
@@ -355,7 +450,121 @@ impl App {
         });
     }
 
+    /// The account a conversation in the current view belongs to.
+    pub fn owner(&self, id: &str) -> usize {
+        if self.folder.is_unified() {
+            if let Some(p) = self.merged.threads.iter().position(|t| t.id == id) {
+                return self.merged_from[p];
+            }
+            if self.open.as_deref() == Some(id) {
+                return self.cur;
+            }
+            if let Some(i) = self.accts.iter().position(|a| a.lists.get(&self.folder).is_some_and(|l| l.threads.iter().any(|t| t.id == id))) {
+                return i;
+            }
+        }
+        self.cur
+    }
+
+    /// `ids` by account.
+    pub fn by_owner(&self, ids: &[String]) -> Vec<(usize, Vec<String>)> {
+        let mut v: Vec<(usize, Vec<String>)> = vec![];
+        for id in ids {
+            let o = self.owner(id);
+            match v.iter_mut().find(|x| x.0 == o) {
+                Some(x) => x.1.push(id.clone()),
+                None => v.push((o, vec![id.clone()])),
+            }
+        }
+        v
+    }
+
+    /// Does any of these conversations have the label?
+    pub fn any_has(&self, ids: &[String], label: &str) -> bool {
+        self.by_owner(ids).iter().any(|(i, ids)| {
+            let Some(a) = self.accts.get(*i) else { return false };
+            ids.iter().any(|id| match a.lists.values().flat_map(|l| l.threads.iter()).find(|t| t.id == *id) {
+                Some(t) => t.has(label),
+                None => a.threads.get(id).is_some_and(|t| t.labels().iter().any(|l| l == label)),
+            })
+        })
+    }
+
+    /// Puts the accounts' lists together into the page of the combined inbox on screen, newest
+    /// first, and asks for more where an account's loaded mail doesn't reach back far enough.
+    fn merge(&mut self) {
+        if !self.folder.is_unified() {
+            return;
+        }
+        // nothing open: back to the account the combined inbox was opened from
+        if self.open.is_none() && self.home_cur < self.accts.len() {
+            self.cur = self.home_cur;
+        }
+        let size = self.s.page_size.clamp(10, 100) as usize;
+        let mut rows: Vec<(i64, usize, &ThreadSummary)> = vec![];
+        // mail older than this may still have newer mail missing between it from some account
+        let mut reach = i64::MIN;
+        let mut open_ends: Vec<(i64, usize, usize, bool)> = vec![];
+        let (mut loading, mut loaded, mut failed) = (false, false, vec![]);
+        for (i, a) in self.accts.iter().enumerate() {
+            let Some(l) = a.lists.get(&self.folder) else { continue };
+            loading |= l.loading;
+            loaded |= l.loaded;
+            if l.error.is_some() {
+                failed.push(a.info.email.clone());
+            }
+            rows.extend(l.threads.iter().map(|t| (t.date(), i, t)));
+            if l.next.is_some() && l.error.is_none() {
+                let oldest = l.threads.iter().map(|t| t.date()).min().unwrap_or(i64::MAX);
+                reach = reach.max(oldest);
+                open_ends.push((oldest, i, l.page, l.loading));
+            }
+        }
+        rows.retain(|r| r.0 >= reach);
+        rows.sort_by_key(|r| std::cmp::Reverse(r.0));
+        let pages = rows.len().div_ceil(size).max(1);
+        if open_ends.is_empty() {
+            self.merged.page = self.merged.page.min(pages - 1);
+        }
+        let page = self.merged.page;
+        let total = rows.len();
+        let slice = &rows[(page * size).min(total)..((page + 1) * size).min(total)];
+        let threads: Vec<ThreadSummary> = slice.iter().map(|r| r.2.clone()).collect();
+        self.merged_from = slice.iter().map(|r| r.1).collect();
+        let short = threads.len() < size;
+        self.merged.threads = threads;
+        self.merged.next = (total > (page + 1) * size || !open_ends.is_empty()).then(String::new);
+        self.merged.est = if open_ends.is_empty() { total as u32 } else { 0 };
+        self.merged.loading = loading;
+        self.merged.loaded = loaded || !loading;
+        self.merged.error = (!failed.is_empty()).then(|| format!("Couldn't load: {}", failed.join(", ")));
+        if short {
+            for (oldest, i, p, busy) in open_ends {
+                if oldest == reach && !busy {
+                    self.load_list_of(i, p + 1, true);
+                    self.merged.loading = true;
+                }
+            }
+        }
+        let ids: HashSet<&String> = self.merged.threads.iter().map(|t| &t.id).collect();
+        self.selected.retain(|id| ids.contains(id));
+    }
+
+    /// Looks up who an account has written to, for the suggestions in the To box. Once.
+    fn learn_contacts(&mut self, email: &str) {
+        let demo = self.demo;
+        let Some(a) = self.accts.iter_mut().find(|a| a.info.email == email) else { return };
+        if a.contacts_asked || demo {
+            return;
+        }
+        let Some(api) = a.api.clone() else { return };
+        a.contacts_asked = true;
+        let acct = email.to_string();
+        self.hub.run(move || Ev::Contacts { acct, threads: api.threads(&[SENT], "", None, 100).map(|r| r.0).unwrap_or_default() });
+    }
+
     pub fn open_thread(&mut self, id: &str) {
+        self.cur = self.owner(id);
         self.open = Some(id.to_string());
         self.thread_error = None;
         self.show_all_msgs = false;
@@ -444,7 +653,54 @@ impl App {
     }
 
     fn handle(&mut self, ev: Ev) {
+        self.answer(ev);
+        self.merge();
+    }
+
+    fn answer(&mut self, ev: Ev) {
         match ev {
+            Ev::Nothing => {}
+            Ev::Contacts { acct, threads } => {
+                if let Some(i) = self.idx_of(&acct) {
+                    if threads.is_empty() {
+                        self.accts[i].contacts_asked = false; // offline perhaps: ask again later
+                    }
+                    self.accts[i].learn_from_list(&threads);
+                    mail::save_cache(&self.accts[i]);
+                }
+            }
+            Ev::Attached { compose, att, name, res } => {
+                let Some(c) = self.composes.iter_mut().find(|c| c.id == compose) else { return };
+                let Some(p) = c.missing.iter().position(|m| m.1 == att) else { return };
+                match res {
+                    Ok(b) => {
+                        c.missing.remove(p);
+                        c.got_file(&name, b);
+                        c.kept = c.dirty_since.is_none();
+                    }
+                    Err(e) => {
+                        c.closing = false; // it can't be saved without this file: show it again
+                        self.toast(format!("Couldn't download \"{name}\": {e}. It's tried again when you send."), None);
+                    }
+                }
+            }
+            Ev::Profile { acct, res } => {
+                let (Some(i), Ok(u)) = (self.idx_of(&acct), res) else { return };
+                if !u.email.eq_ignore_ascii_case(&acct) {
+                    return;
+                }
+                let info = &mut self.accts[i].info;
+                let name = if u.name.is_empty() { info.name.clone() } else { u.name };
+                if info.picture != u.picture || info.name != name {
+                    info.picture = u.picture;
+                    info.name = name;
+                    let info = info.clone();
+                    if let Some(x) = self.s.accounts.iter_mut().find(|x| x.email.eq_ignore_ascii_case(&acct)) {
+                        *x = info;
+                    }
+                    self.s.save();
+                }
+            }
             Ev::Labels(acct, res) => {
                 let Some(i) = self.idx_of(&acct) else { return };
                 match res {
@@ -480,7 +736,21 @@ impl App {
                 }
                 list.loading = false;
                 match res {
-                    Ok((threads, next, est)) => {
+                    Ok((mut threads, next, est)) => {
+                        // the combined inbox keeps every page it has loaded, in one long list
+                        if folder.is_unified() {
+                            let fresh: HashSet<String> = threads.iter().map(|t| t.id.clone()).collect();
+                            let oldest = threads.iter().map(|t| t.date()).min().unwrap_or(i64::MAX);
+                            let more = next.is_some();
+                            let mut old = std::mem::take(&mut list.threads);
+                            old.retain(|t| !fresh.contains(&t.id) && (page > 0 || more && t.date() < oldest));
+                            if page > 0 {
+                                old.append(&mut threads);
+                                threads = old;
+                            } else {
+                                threads.append(&mut old);
+                            }
+                        }
                         list.page = page;
                         list.loaded = true;
                         list.error = None;
@@ -515,12 +785,14 @@ impl App {
                         if next.is_some() {
                             list.tokens.push(next);
                         }
-                        // the open conversation's summary may have changed: reload it if so
                         a.error = None;
+                        let seen = std::mem::take(&mut a.lists.get_mut(&folder).unwrap().threads);
+                        a.learn_from_list(&seen);
+                        a.lists.get_mut(&folder).unwrap().threads = seen;
                         if folder == crate::mail::HOME && page == 0 {
                             mail::save_cache(a);
                         }
-                        if is_current {
+                        if is_current && !folder.is_unified() {
                             self.selected.retain(|id| self.accts[i].lists[&folder].threads.iter().any(|t| t.id == *id));
                         }
                     }
@@ -546,14 +818,15 @@ impl App {
                             if t.messages.iter().all(|m| m.has(DRAFT)) {
                                 if let Some(m) = t.messages.last().cloned() {
                                     self.open = None;
-                                    let mut c = Compose::from_draft(self.next_id, &self.accts[i].info, &m);
-                                    self.next_id += 1;
-                                    self.find_draft_id(&mut c, &m.id);
-                                    self.composes.push(c);
+                                    self.edit_draft(i, &m);
                                 }
                             }
                         }
                         self.accts[i].cache_thread(t);
+                        if i == self.cur && self.reply_when_open.as_ref().is_some_and(|r| r.0 == id) {
+                            let (_, kind) = self.reply_when_open.take().unwrap();
+                            self.reply_to_last(kind);
+                        }
                     }
                     Err(e) => {
                         if i == self.cur && self.open.as_deref() == Some(id.as_str()) {
@@ -573,9 +846,14 @@ impl App {
                         self.accts[i].error = None;
                         if (changed || expired) && !first {
                             self.load_labels(i);
+                            if self.folder.is_unified() {
+                                self.load_list_of(i, 0, true);
+                            }
                             if i == self.cur {
-                                let page = self.list().map_or(0, |l| l.page);
-                                self.load_list(page, true);
+                                if !self.folder.is_unified() {
+                                    let page = self.list().map_or(0, |l| l.page);
+                                    self.load_list(page, true);
+                                }
                                 if let Some(id) = self.open.clone() {
                                     // new replies in the open conversation
                                     let a = &self.accts[i];
@@ -608,7 +886,9 @@ impl App {
                     self.toast(format!("Couldn't {what}: {e}"), None);
                     if let Some(i) = self.idx_of(&acct) {
                         self.account_error(i, e);
-                        if i == self.cur {
+                        if self.folder.is_unified() {
+                            self.load_list_of(i, 0, true);
+                        } else if i == self.cur {
                             let page = self.list().map_or(0, |l| l.page);
                             self.load_list(page, true);
                         }
@@ -624,8 +904,9 @@ impl App {
                     }
                 }
             }
-            Ev::Sent { acct, res } => match res {
+            Ev::Sent { acct, key, res } => match res {
                 Ok(id) => {
+                    crate::compose::keep::remove(&key);
                     let t = self.toast("Message sent", None);
                     if let Some(toast) = self.toasts.iter_mut().find(|x| x.id == t) {
                         toast.view = Some((acct.clone(), id));
@@ -646,18 +927,48 @@ impl App {
                     let mut c = *c;
                     c.minimized = false;
                     c.closing = false;
+                    c.touch(now(&self.ctx));
                     self.composes.push(c);
                 }
             },
-            Ev::Draft { acct: _, compose, res } => {
+            Ev::Draft { acct, compose, made, res } => {
+                let t = now(&self.ctx);
                 if let Some(c) = self.composes.iter_mut().find(|c| c.id == compose) {
                     c.saving = false;
                     match res {
                         Ok(id) => {
                             c.draft_id = Some(id);
-                            c.saved_note = "Draft saved".into();
+                            if made {
+                                c.saved_note = "Draft saved".into();
+                                if c.dirty_since.is_none() {
+                                    crate::compose::keep::remove(&c.key);
+                                    c.kept = false;
+                                }
+                            }
                         }
-                        Err(e) => c.saved_note = format!("Couldn't save draft: {e}"),
+                        Err(_) if !made => {}
+                        Err(e) => {
+                            // keep it open, with its copy on disk, and try again in a while
+                            c.saved_note = format!("Couldn't save the draft, trying again: {e}");
+                            c.dirty_since = Some(c.dirty_since.unwrap_or(t).max(t + 8.0));
+                            if std::mem::take(&mut c.closing) {
+                                self.toast(format!("Couldn't save the draft, so it stays open: {e}"), None);
+                            }
+                        }
+                    }
+                } else if let Some(p) = self.sends.iter_mut().find(|p| p.compose.id == compose) {
+                    // "Send" was clicked while the draft was being saved: it goes when the mail does
+                    p.compose.saving = false;
+                    if let Ok(id) = res {
+                        p.compose.draft_id = Some(id);
+                    }
+                } else if let (true, Ok(id)) = (made, res) {
+                    // sent or discarded meanwhile: the draft is a leftover
+                    if let Some(api) = self.idx_of(&acct).and_then(|i| self.accts[i].api.clone()) {
+                        self.hub.must(move || {
+                            let _ = api.delete_draft(&id);
+                            Ev::Nothing
+                        });
                     }
                 }
             }
@@ -748,13 +1059,41 @@ impl App {
         }
     }
 
-    fn find_draft_id(&mut self, c: &mut Compose, msg_id: &str) {
-        let Some(a) = self.acct() else { return };
-        let Some(api) = a.api.clone() else { return };
-        let email = a.info.email.clone();
+    /// Opens a saved draft for editing.
+    pub fn edit_draft(&mut self, i: usize, m: &Message) {
+        let mut c = Compose::from_draft(self.next_id, &self.accts[i].info, m);
+        self.next_id += 1;
+        c.sig = self.s.signature.get(&c.from.email).cloned().unwrap_or_default();
         let id = c.id;
-        let msg = msg_id.to_string();
-        self.hub.run(move || Ev::Draft { acct: email, compose: id, res: api.draft_for_message(&msg).and_then(|d| d.ok_or_else(|| "draft not found".to_string())) });
+        if let Some(api) = self.accts[i].api.clone() {
+            // no saving until its id is known, or there'd be two drafts
+            c.saving = true;
+            let (acct, msg) = (c.from.email.clone(), m.id.clone());
+            self.hub.run(move || Ev::Draft { acct, compose: id, made: false, res: api.draft_for_message(&msg).and_then(|d| d.ok_or_else(|| "draft not found".to_string())) });
+        }
+        self.composes.push(c);
+        self.fetch_missing(id);
+    }
+
+    /// Opens a "New message" window from the account on screen.
+    pub fn new_message(&mut self) {
+        let Some(info) = self.acct().map(|a| a.info.clone()) else { return };
+        if self.composes.iter().filter(|c| !c.inline && !c.closing).count() >= 3 {
+            self.toast("Close a message window first.", None);
+            return;
+        }
+        let sig = self.s.signature.get(&info.email).cloned().unwrap_or_default();
+        let c = Compose::new(self.next_id, &info, &sig);
+        self.next_id += 1;
+        self.composes.push(c);
+        self.learn_contacts(&info.email);
+    }
+
+    fn reply_to_last(&mut self, kind: Kind) {
+        let last = self.open.as_ref().and_then(|o| self.acct().and_then(|a| a.threads.get(o))).and_then(|t| t.messages.iter().rev().find(|m| !m.has(DRAFT))).map(|m| m.id.clone());
+        if let Some(m) = last {
+            self.acts.push(Act::Reply(m, kind));
+        }
     }
 
     fn add_account(&mut self, u: auth::UserInfo, g: auth::Grant) {
@@ -797,6 +1136,7 @@ impl App {
             return;
         }
         self.cur = idx;
+        self.home_cur = idx;
         self.s.active = self.accts[idx].info.email.clone();
         self.s.save();
         self.folder = crate::mail::HOME;
@@ -804,6 +1144,7 @@ impl App {
         self.selected.clear();
         self.all_matching = false;
         self.cursor = None;
+        self.anchor = None;
         self.search.clear();
         self.page = Page::Mail;
         self.account_menu = false;
@@ -918,25 +1259,39 @@ impl App {
             return;
         }
         let folder = self.folder.clone();
-        let demo = self.demo;
+        let groups = self.by_owner(&ids);
         if drop {
             self.after_leaving(&ids);
         }
-        let Some(a) = self.accts.get_mut(self.cur) else { return };
-        let email = a.info.email.clone();
-        let rows: Vec<(usize, ThreadSummary)> = a.lists.get(&folder).map(|l| l.threads.iter().enumerate().filter(|(_, t)| ids.contains(&t.id)).map(|(i, t)| (i, t.clone())).collect()).unwrap_or_default();
-        let add_r: Vec<&str> = add.iter().map(|s| s.as_str()).collect();
-        let rem_r: Vec<&str> = remove.iter().map(|s| s.as_str()).collect();
-        a.apply_labels(&ids, &add_r, &rem_r);
-        self.remember_mod(&email, &ids, &add, &remove);
-        let Some(a) = self.accts.get_mut(self.cur) else { return };
-        if drop {
-            a.drop_from(&folder, &ids);
-            // and from the other inbox lists
-            if folder.is_inbox() {
-                for f in [Folder::Inbox, Folder::Tab(CAT_PROMOTIONS.into()), Folder::Tab(CAT_SOCIAL.into()), Folder::Tab(CAT_UPDATES.into()), Folder::Tab(CAT_FORUMS.into())] {
-                    a.drop_from(&f, &ids);
+        let mut undos = vec![];
+        for (i, ids) in groups {
+            let Some(a) = self.accts.get_mut(i) else { continue };
+            let email = a.info.email.clone();
+            let rows: Vec<(usize, ThreadSummary)> = a.lists.get(&folder).map(|l| l.threads.iter().enumerate().filter(|(_, t)| ids.contains(&t.id)).map(|(i, t)| (i, t.clone())).collect()).unwrap_or_default();
+            let add_r: Vec<&str> = add.iter().map(|s| s.as_str()).collect();
+            let rem_r: Vec<&str> = remove.iter().map(|s| s.as_str()).collect();
+            a.apply_labels(&ids, &add_r, &rem_r);
+            if drop {
+                a.drop_from(&folder, &ids);
+            }
+            // out of the inbox: gone from every inbox list, whichever view it was done in
+            if rem_r.contains(&INBOX) {
+                for f in [Folder::Inbox, Folder::Unified(String::new()), Folder::Tab(CAT_PROMOTIONS.into()), Folder::Tab(CAT_SOCIAL.into()), Folder::Tab(CAT_UPDATES.into()), Folder::Tab(CAT_FORUMS.into())] {
+                    if f != folder {
+                        a.drop_from(&f, &ids);
+                    }
                 }
+            }
+            let api = a.api.clone();
+            self.remember_mod(&email, &ids, &add, &remove);
+            undos.push(UndoKind::Labels { acct: email.clone(), ids: ids.clone(), add: add.clone(), remove: remove.clone(), folder: folder.clone(), rows });
+            if let (false, Some(api)) = (self.demo, api) {
+                let (add, remove) = (add.clone(), remove.clone());
+                self.hub.must(move || {
+                    let a: Vec<&str> = add.iter().map(|s| s.as_str()).collect();
+                    let r: Vec<&str> = remove.iter().map(|s| s.as_str()).collect();
+                    Ev::Done { acct: email, what: "update the conversation".into(), res: api.modify_threads(&ids, &a, &r) }
+                });
             }
         }
         for id in &ids {
@@ -945,19 +1300,23 @@ impl App {
         if self.selected.is_empty() {
             self.all_matching = false;
         }
-        let u = undo.then(|| UndoKind::Labels { acct: email.clone(), ids: ids.clone(), add: add.clone(), remove: remove.clone(), folder: folder.clone(), rows });
         if let Some(t) = toast {
-            self.toast(t, u);
+            self.toast(t, undo.then_some(UndoKind::Many(undos)));
         }
-        if demo {
+    }
+
+    /// Takes conversations out of the inbox. They stay in All Mail, searches and labels.
+    fn archive(&mut self, ids: Vec<String>) {
+        let ids: Vec<String> = ids.into_iter().filter(|id| self.any_has(std::slice::from_ref(id), INBOX)).collect();
+        if ids.is_empty() {
             return;
         }
-        let Some(api) = self.accts[self.cur].api.clone() else { return };
-        self.hub.run(move || {
-            let a: Vec<&str> = add.iter().map(|s| s.as_str()).collect();
-            let r: Vec<&str> = remove.iter().map(|s| s.as_str()).collect();
-            Ev::Done { acct: email, what: "update the conversation".into(), res: api.modify_threads(&ids, &a, &r) }
-        });
+        let leaves = self.folder.home_label() == Some(INBOX);
+        if !leaves {
+            self.after_leaving(&ids);
+        }
+        let text = if ids.len() == 1 { "Conversation archived.".to_string() } else { format!("{} conversations archived.", ids.len()) };
+        self.modify(ids, vec![], vec![INBOX.into()], Some(text), leaves, true);
     }
 
     /// Notes a label change so list data fetched just before it doesn't undo it on screen.
@@ -975,44 +1334,61 @@ impl App {
             return;
         }
         let folder = self.folder.clone();
+        let groups = self.by_owner(&ids);
         if !undo_trash {
             self.after_leaving(&ids);
         }
-        let demo = self.demo;
-        let Some(a) = self.accts.get_mut(self.cur) else { return };
-        let email = a.info.email.clone();
-        let rows: Vec<(usize, ThreadSummary)> = a.lists.get(&folder).map(|l| l.threads.iter().enumerate().filter(|(_, t)| ids.contains(&t.id)).map(|(i, t)| (i, t.clone())).collect()).unwrap_or_default();
-        if !undo_trash {
-            let folders: Vec<Folder> = a.lists.keys().cloned().collect();
-            for f in folders {
-                a.drop_from(&f, &ids);
-            }
-        }
+        let home: Vec<String> = folder.home_label().map(|h| vec![h.to_string()]).unwrap_or_default();
+        let mut undos = vec![];
+        let n = ids.len();
         for id in &ids {
             self.selected.remove(id);
         }
-        let home: Vec<String> = folder.home_label().map(|h| vec![h.to_string()]).unwrap_or_default();
-        if undo_trash {
-            self.remember_mod(&email, &ids, &home, &[TRASH.to_string()]);
-        } else {
-            self.remember_mod(&email, &ids, &[TRASH.to_string()], &home);
+        for (i, ids) in groups {
+            let Some(a) = self.accts.get_mut(i) else { continue };
+            let email = a.info.email.clone();
+            let rows: Vec<(usize, ThreadSummary)> = a.lists.get(&folder).map(|l| l.threads.iter().enumerate().filter(|(_, t)| ids.contains(&t.id)).map(|(i, t)| (i, t.clone())).collect()).unwrap_or_default();
+            if !undo_trash {
+                let folders: Vec<Folder> = a.lists.keys().cloned().collect();
+                for f in folders {
+                    a.drop_from(&f, &ids);
+                }
+            }
+            let api = a.api.clone();
+            if undo_trash {
+                self.remember_mod(&email, &ids, &home, &[TRASH.to_string()]);
+            } else {
+                self.remember_mod(&email, &ids, &[TRASH.to_string()], &home);
+                undos.push(UndoKind::Untrash { acct: email.clone(), ids: ids.clone(), folder: folder.clone(), rows });
+            }
+            if let (false, Some(api)) = (self.demo, api) {
+                self.hub.must(move || Ev::Done { acct: email, what: "move to Trash".into(), res: api.trash_threads(&ids, undo_trash) });
+            }
         }
         if !undo_trash {
-            let n = ids.len();
             let text = if n == 1 { "Conversation moved to Trash.".to_string() } else { format!("{n} conversations moved to Trash.") };
-            self.toast(text, Some(UndoKind::Untrash { acct: email.clone(), ids: ids.clone(), folder, rows }));
+            self.toast(text, Some(UndoKind::Many(undos)));
         }
-        if demo {
-            return;
-        }
-        let Some(api) = self.accts[self.cur].api.clone() else { return };
-        self.hub.run(move || Ev::Done { acct: email, what: "move to Trash".into(), res: api.trash_threads(&ids, undo_trash) });
     }
 
     fn undo(&mut self, toast: u64) {
         let Some(pos) = self.toasts.iter().position(|t| t.id == toast) else { return };
         let t = self.toasts.remove(pos);
         match t.undo {
+            Some(UndoKind::Many(v)) => v.into_iter().for_each(|u| self.undo_one(Some(u))),
+            u => self.undo_one(u),
+        }
+    }
+
+    fn undo_one(&mut self, u: Option<UndoKind>) {
+        match u {
+            Some(UndoKind::Many(_)) | None => {}
+            Some(UndoKind::Discard(c)) => {
+                let mut c = *c;
+                c.touch(now(&self.ctx));
+                self.composes.push(c);
+                self.toast("Draft restored.", None);
+            }
             Some(UndoKind::Labels { acct, ids, add, remove, folder, rows }) => {
                 let Some(i) = self.idx_of(&acct) else { return };
                 self.remember_mod(&acct, &ids, &remove, &add);
@@ -1039,7 +1415,7 @@ impl App {
                 self.toast("Action undone.", None);
                 if !self.demo {
                     if let Some(api) = self.accts[i].api.clone() {
-                        self.hub.run(move || {
+                        self.hub.must(move || {
                             let a: Vec<&str> = remove.iter().map(|s| s.as_str()).collect();
                             let r: Vec<&str> = add.iter().map(|s| s.as_str()).collect();
                             Ev::Done { acct, what: "undo".into(), res: api.modify_threads(&ids, &a, &r) }
@@ -1062,7 +1438,7 @@ impl App {
                 self.toast("Action undone.", None);
                 if !self.demo {
                     if let Some(api) = self.accts[i].api.clone() {
-                        self.hub.run(move || Ev::Done { acct, what: "undo".into(), res: api.trash_threads(&ids, true) });
+                        self.hub.must(move || Ev::Done { acct, what: "undo".into(), res: api.trash_threads(&ids, true) });
                     }
                 }
             }
@@ -1070,11 +1446,11 @@ impl App {
                 if let Some(p) = self.sends.iter().position(|s| s.compose.id == id) {
                     let mut c = self.sends.remove(p).compose;
                     c.minimized = false;
+                    c.touch(now(&self.ctx));
                     self.composes.push(c);
                     self.toast("Sending undone.", None);
                 }
             }
-            None => {}
         }
     }
 
@@ -1086,9 +1462,33 @@ impl App {
     }
 
     fn act(&mut self, a: Act) {
+        self.do_act(a);
+        self.merge();
+    }
+
+    fn do_act(&mut self, a: Act) {
         match a {
+            Act::Archive(ids) => self.archive(ids),
+            Act::SendNow(id) => {
+                if let Some(p) = self.composes.iter().position(|c| c.id == id) {
+                    let c = self.composes.remove(p);
+                    crate::compose::keep::save(&c);
+                    self.send(c);
+                }
+            }
+            Act::OpenReply(id, kind) => {
+                self.account_menu = false;
+                self.reply_when_open = None;
+                self.open_thread(&id);
+                if self.acct().is_some_and(|a| a.threads.contains_key(&id)) {
+                    self.reply_to_last(kind);
+                } else {
+                    self.reply_when_open = Some((id, kind));
+                }
+            }
             Act::Open(id) => {
                 self.account_menu = false;
+                self.reply_when_open = None;
                 self.open_thread(&id);
             }
             Act::CloseThread => {
@@ -1100,10 +1500,20 @@ impl App {
                 self.selected.clear();
                 self.all_matching = false;
                 self.cursor = None;
-                if !matches!(f, Folder::Search(_)) {
+                self.anchor = None;
+                if f.searched().is_none() {
                     self.search.clear();
                 }
                 let same = self.folder == f;
+                if self.folder.is_unified() && self.home_cur < self.accts.len() {
+                    self.cur = self.home_cur;
+                }
+                if f.is_unified() {
+                    self.home_cur = self.cur;
+                    if !same {
+                        self.merged = List { loading: true, ..Default::default() };
+                    }
+                }
                 self.folder = f;
                 self.list_scroll_top = true;
                 let has = self.list().is_some_and(|l| l.loaded);
@@ -1122,18 +1532,15 @@ impl App {
             }
             Act::DeleteForever(ids) => {
                 let folder = self.folder.clone();
+                let groups = self.by_owner(&ids);
                 self.after_leaving(&ids);
-                if let Some(a) = self.acct_mut() {
-                    a.drop_from(&folder, &ids);
-                }
                 let n = ids.len();
                 self.toast(format!("{n} conversation{} deleted forever.", if n == 1 { "" } else { "s" }), None);
-                if !self.demo {
-                    if let Some(a) = self.acct() {
-                        if let Some(api) = a.api.clone() {
-                            let email = a.info.email.clone();
-                            self.hub.run(move || Ev::Done { acct: email, what: "delete".into(), res: api.delete_threads(&ids) });
-                        }
+                for (i, ids) in groups {
+                    self.accts[i].drop_from(&folder, &ids);
+                    if let (false, Some(api)) = (self.demo, self.accts[i].api.clone()) {
+                        let email = self.accts[i].info.email.clone();
+                        self.hub.must(move || Ev::Done { acct: email, what: "delete".into(), res: api.delete_threads(&ids) });
                     }
                 }
             }
@@ -1160,15 +1567,24 @@ impl App {
                 let np = if d > 0 && can_next { page + 1 } else if d < 0 && page > 0 { page - 1 } else { return };
                 self.selected.clear();
                 self.cursor = None;
+                self.anchor = None;
                 self.list_scroll_top = true;
-                self.load_list(np, false);
+                if self.folder.is_unified() {
+                    self.merged.page = np; // merge() loads what's missing
+                } else {
+                    self.load_list(np, false);
+                }
             }
             Act::Refresh => {
                 let page = self.list().map_or(0, |l| l.page);
                 self.load_list(page, false);
                 self.load_labels(self.cur);
                 if !self.demo {
-                    self.poll(self.cur);
+                    for i in 0..self.accts.len() {
+                        if i == self.cur || self.folder.is_unified() {
+                            self.poll(i);
+                        }
+                    }
                 }
             }
             Act::Reply(msg_id, kind) => {
@@ -1178,6 +1594,8 @@ impl App {
                 let sig = self.s.signature.get(&info.email).cloned().unwrap_or_default();
                 let mut c = Compose::reply(self.next_id, &info, &m, kind, &sig);
                 self.next_id += 1;
+                c.reveal = 4;
+                let id = c.id;
                 // forwarded attachments
                 if kind == Kind::Forward {
                     for att in m.attachments.iter().filter(|a| !a.inline) {
@@ -1188,11 +1606,13 @@ impl App {
                     }
                 }
                 // one inline reply at a time in the open conversation
-                self.composes.retain(|x| !(x.inline && x.is_blank()));
+                self.composes.retain(|x| !(x.inline && x.untouched()));
                 if let Some(x) = self.composes.iter_mut().find(|x| x.inline) {
                     x.inline = false;
                 }
                 self.composes.push(c);
+                self.fetch_missing(id);
+                self.learn_contacts(&info.email);
             }
             Act::EditDraft(thread) => {
                 self.open_thread(&thread);
@@ -1201,7 +1621,11 @@ impl App {
             Act::SignOut(i) => self.sign_out(i),
             Act::Search(q) => {
                 let q = q.trim().to_string();
-                if q.is_empty() {
+                if self.folder.is_unified() {
+                    // from the combined inbox: search every account
+                    self.search = q.clone();
+                    self.act(Act::Go(Folder::Unified(q)));
+                } else if q.is_empty() {
                     self.act(Act::Go(crate::mail::HOME));
                 } else {
                     self.search = q.clone();
@@ -1214,6 +1638,7 @@ impl App {
                     let c = Compose::mailto(self.next_id, &info, rest);
                     self.next_id += 1;
                     self.composes.push(c);
+                    self.learn_contacts(&info.email);
                 } else if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("www.") {
                     let u = if url.starts_with("www.") { format!("https://{url}") } else { url };
                     let _ = open::that_detached(u);
@@ -1247,13 +1672,14 @@ impl App {
                     if np >= 0 && (np as usize) < ids.len() {
                         let id = ids[np as usize].clone();
                         self.cursor = Some(np as usize);
+                        self.show_cursor = true;
                         self.open_thread(&id);
                     }
                 }
             }
             Act::Undo(id) => self.undo(id),
             Act::NewLabel(name, apply) => {
-                let Some(a) = self.acct() else { return };
+                let Some(a) = self.accts.get(apply.first().map_or(self.cur, |id| self.owner(id))) else { return };
                 let email = a.info.email.clone();
                 if self.demo {
                     let l = Label { id: format!("Label_{}", self.next_id), name: name.clone(), list_visibility: "labelShow".into(), ..Default::default() };
@@ -1287,17 +1713,7 @@ impl App {
                 self.page = Page::Settings;
                 self.open = None;
             }
-            Act::ComposeNew => {
-                let Some(info) = self.acct().map(|a| a.info.clone()) else { return };
-                if self.composes.iter().filter(|c| !c.inline).count() >= 3 {
-                    self.toast("Close a message window first.", None);
-                    return;
-                }
-                let sig = self.s.signature.get(&info.email).cloned().unwrap_or_default();
-                let c = Compose::new(self.next_id, &info, &sig);
-                self.next_id += 1;
-                self.composes.push(c);
-            }
+            Act::ComposeNew => self.new_message(),
             Act::AllowImages(msg) => {
                 self.allow_images.insert(msg);
             }
@@ -1328,6 +1744,7 @@ impl App {
         let t = now(&self.ctx);
         let delay = self.s.undo_send.min(30) as f64;
         c.inline = false;
+        c.closing = false;
         let id = c.id;
         let toast = self.next_id;
         self.next_id += 1;
@@ -1347,35 +1764,27 @@ impl App {
         for p in due {
             self.toasts.retain(|x| x.id != p.toast);
             let c = p.compose;
-            let Some(idx) = self.idx_of(&c.from.email) else { continue };
+            let Some(idx) = self.idx_of(&c.from.email) else {
+                // signed out meanwhile: the copy on disk comes back with the account
+                self.toast(format!("Not sent: {} is signed out.", c.from.email), None);
+                continue;
+            };
+            let (email, key) = (c.from.email.clone(), c.key.clone());
             if self.demo {
-                self.hub.send_now(Ev::Sent { acct: c.from.email.clone(), res: Ok(c.thread.clone().unwrap_or_default()) });
+                self.hub.send_now(Ev::Sent { acct: email, key, res: Ok(c.thread.clone().unwrap_or_default()) });
                 continue;
             }
-            let Some(api) = self.accts[idx].api.clone() else { continue };
-            let email = c.from.email.clone();
-            self.hub.run(move || {
+            let Some(api) = self.accts[idx].api.clone() else {
+                self.hub.send_now(Ev::Sent { acct: email, key, res: Err(("please sign in to this account again first.".into(), Box::new(c))) });
+                continue;
+            };
+            self.hub.must(move || {
                 let mut c = c;
-                // forwarded attachments we haven't downloaded yet
-                for (msg, att, name) in std::mem::take(&mut c.missing) {
-                    if let Ok(bytes) = api.attachment(&msg, &att) {
-                        if let Some(f) = c.files.iter_mut().find(|f| f.0 == name && f.2.is_empty()) {
-                            f.2 = bytes;
-                        }
-                    }
-                }
-                c.files.retain(|f| !f.2.is_empty());
-                let raw = crate::mime::build(&c.outgoing());
-                let res = match api.send(&raw, c.thread.as_deref()) {
-                    Ok(_) => {
-                        if let Some(d) = &c.draft_id {
-                            let _ = api.delete_draft(d);
-                        }
-                        Ok(c.thread.clone().unwrap_or_default())
-                    }
+                let res = match crate::compose::deliver(&api, &mut c) {
+                    Ok(()) => Ok(c.thread.clone().unwrap_or_default()),
                     Err(e) => Err((e, Box::new(c))),
                 };
-                Ev::Sent { acct: email, res }
+                Ev::Sent { acct: email, key, res }
             });
         }
         if let Some(next) = self.sends.iter().map(|s| s.at).reduce(f64::min) {
@@ -1389,36 +1798,56 @@ impl App {
         let mut jobs = vec![];
         for c in &mut self.composes {
             if let Some(since) = c.dirty_since {
-                if t - since > 2.5 && !c.saving && !c.is_blank() {
+                // a copy on disk first, then the draft in Gmail
+                if !c.kept && !c.is_blank() && (t - since > 0.7 || c.closing) {
+                    c.kept = true;
+                    crate::compose::keep::save(c);
+                }
+                if c.is_blank() && c.draft_id.is_none() {
+                    crate::compose::keep::remove(&c.key);
+                    c.dirty_since = None;
+                } else if t - since > 2.5 && !c.saving && c.missing.is_empty() {
                     c.dirty_since = None;
                     c.saving = true;
                     c.saved_note = "Saving…".into();
                     jobs.push((c.id, c.from.email.clone(), c.draft_id.clone(), crate::mime::build(&c.outgoing()), c.thread.clone()));
                 } else if !c.saving {
-                    self.ctx.request_repaint_after(std::time::Duration::from_millis(600));
+                    self.ctx.request_repaint_after(std::time::Duration::from_millis(400));
                 }
             }
         }
         for (id, email, draft, raw, thread) in jobs {
             if self.demo {
-                self.hub.send_now(Ev::Draft { acct: email, compose: id, res: Ok("demo".into()) });
+                self.hub.send_now(Ev::Draft { acct: email, compose: id, made: true, res: Ok("demo".into()) });
                 continue;
             }
-            let Some(api) = self.idx_of(&email).and_then(|i| self.accts[i].api.clone()) else { continue };
-            self.hub.run(move || Ev::Draft { acct: email, compose: id, res: api.save_draft(draft.as_deref(), &raw, thread.as_deref()) });
+            let Some(api) = self.idx_of(&email).and_then(|i| self.accts[i].api.clone()) else {
+                self.hub.send_now(Ev::Draft { acct: email, compose: id, made: true, res: Err("please sign in to this account again.".into()) });
+                continue;
+            };
+            self.hub.must(move || Ev::Draft { acct: email, compose: id, made: true, res: api.save_draft(draft.as_deref(), &raw, thread.as_deref()) });
         }
     }
 
     pub fn discard(&mut self, id: u64) {
         let Some(p) = self.composes.iter().position(|c| c.id == id) else { return };
-        let c = self.composes.remove(p);
-        if let Some(d) = c.draft_id {
+        let mut c = self.composes.remove(p);
+        crate::compose::keep::remove(&c.key);
+        let blank = c.is_blank() && c.draft_id.is_none() || c.dirty_since.is_none() && c.draft_id.is_none() && !c.saving;
+        if let Some(d) = c.draft_id.take() {
             if let Some(api) = self.idx_of(&c.from.email).and_then(|i| self.accts[i].api.clone()) {
-                std::thread::spawn(move || {
+                self.hub.must(move || {
                     let _ = api.delete_draft(&d);
+                    Ev::Nothing
                 });
             }
-            self.toast("Draft discarded.", None);
+        }
+        // nothing written: nothing to bring back
+        if !blank {
+            c.saving = false;
+            c.closing = false;
+            c.saved_note.clear();
+            self.toast("Draft discarded.", Some(UndoKind::Discard(Box::new(c))));
         }
     }
 
@@ -1474,6 +1903,7 @@ impl App {
                     Key::T => Some(Folder::Label(SENT.into())),
                     Key::D => Some(Folder::Label(DRAFT.into())),
                     Key::A => Some(Folder::All),
+                    Key::U if self.accts.len() > 1 => Some(Folder::Unified(String::new())),
                     _ => None,
                 };
                 if let Some(f) = f {
@@ -1512,13 +1942,32 @@ impl App {
             match key {
                 Key::G => self.key_g = Some(t),
                 Key::C if !modifiers.shift => self.acts.push(Act::ComposeNew),
-                Key::J | Key::K if !modifiers.shift => {
-                    let d: i32 = if key == Key::J { 1 } else { -1 };
+                // in an open conversation the arrows scroll it; next to the list they go through it
+                Key::ArrowDown | Key::ArrowUp if self.open.is_some() && !self.s.reading_pane => self.reader_scroll += if key == Key::ArrowDown { 80.0 } else { -80.0 },
+                Key::PageDown | Key::PageUp | Key::Space | Key::Home | Key::End => {
+                    let page = (ctx.content_rect().height() - 180.0).max(100.0);
+                    let d = match key {
+                        Key::PageDown => page,
+                        Key::Space if !modifiers.shift => page,
+                        Key::PageUp | Key::Space => -page,
+                        Key::Home => -1e6,
+                        _ => 1e6,
+                    };
                     if self.open.is_some() {
+                        self.reader_scroll += d;
+                    } else if key != Key::Space {
+                        self.list_scroll += d;
+                    }
+                }
+                Key::J | Key::K | Key::ArrowDown | Key::ArrowUp if !modifiers.shift => {
+                    let d: i32 = if matches!(key, Key::J | Key::ArrowDown) { 1 } else { -1 };
+                    if self.page != Page::Mail {
+                    } else if self.open.is_some() {
                         self.acts.push(Act::Neighbor(d));
                     } else if n > 0 {
                         let c = self.cursor.map_or(0, |c| (c as i32 + d).clamp(0, n as i32 - 1) as usize);
                         self.cursor = Some(c);
+                        self.show_cursor = true;
                     }
                 }
                 Key::N | Key::P if self.open.is_some() => {
@@ -1539,12 +1988,20 @@ impl App {
                         self.account_menu = false;
                     }
                 }
-                Key::E | Key::Y => {
+                Key::E => {
                     let ids = self.targets();
-                    if let Some(home) = self.folder.home_label().map(String::from) {
-                        let n = ids.len();
-                        let text = if n == 1 { "Conversation archived.".to_string() } else { format!("{n} conversations archived.") };
-                        self.acts.push(Act::Modify { ids, add: vec![], remove: vec![home], toast: Some(text), drop: true, undo: true });
+                    self.acts.push(Act::Archive(ids));
+                }
+                // out of the view it's in: the inbox, or a label
+                Key::Y => {
+                    let ids = self.targets();
+                    match self.folder.home_label().filter(|h| *h != INBOX).map(String::from) {
+                        Some(home) if !self.folder.is_trash_or_spam() => {
+                            let name = self.acct().and_then(|a| a.labels.iter().find(|l| l.id == home)).map(|l| l.name.clone()).unwrap_or_default();
+                            self.acts.push(Act::Modify { ids, add: vec![], remove: vec![home], toast: Some(format!("Removed from \"{name}\".")), drop: true, undo: true });
+                        }
+                        Some(_) => {}
+                        None => self.acts.push(Act::Archive(ids)),
                     }
                 }
                 Key::Delete => {
@@ -1561,6 +2018,7 @@ impl App {
                         if !self.selected.remove(&id) {
                             self.selected.insert(id);
                         }
+                        self.anchor = self.cursor;
                     }
                 }
                 Key::I if modifiers.shift => {
@@ -1573,15 +2031,11 @@ impl App {
                     self.acts.push(Act::CloseThread);
                 }
                 Key::R | Key::A | Key::F if self.open.is_some() => {
-                    let last = self.open.as_ref().and_then(|o| self.acct().and_then(|a| a.threads.get(o))).and_then(|t| t.messages.iter().rev().find(|m| !m.has(DRAFT))).map(|m| m.id.clone());
-                    if let Some(m) = last {
-                        let k = match key {
-                            Key::R => Kind::Reply,
-                            Key::A => Kind::ReplyAll,
-                            _ => Kind::Forward,
-                        };
-                        self.acts.push(Act::Reply(m, k));
-                    }
+                    self.reply_to_last(match key {
+                        Key::R => Kind::Reply,
+                        Key::A => Kind::ReplyAll,
+                        _ => Kind::Forward,
+                    });
                 }
                 Key::Z => {
                     if let Some(t) = self.toasts.iter().rev().find(|t| t.undo.is_some()) {
@@ -1614,7 +2068,12 @@ impl App {
     }
 
     pub fn is_starred(&self, id: &str) -> bool {
-        self.acct().is_some_and(|a| a.lists.values().flat_map(|l| l.threads.iter()).find(|t| t.id == id).map(|t| t.starred()).or_else(|| a.threads.get(id).map(|t| t.labels().iter().any(|l| l == STARRED))).unwrap_or(false))
+        self.accts.get(self.owner(id)).is_some_and(|a| a.lists.values().flat_map(|l| l.threads.iter()).find(|t| t.id == id).map(|t| t.starred()).or_else(|| a.threads.get(id).map(|t| t.labels().iter().any(|l| l == STARRED))).unwrap_or(false))
+    }
+
+    /// Unread conversations in every account's inbox.
+    pub fn inbox_unread(&self) -> u32 {
+        self.accts.iter().map(|a| a.unread).sum()
     }
 
     fn update_title(&mut self) {
@@ -1625,11 +2084,13 @@ impl App {
                 let unread = match &self.folder {
                     Folder::Inbox | Folder::Tab(_) => a.label_unread(INBOX),
                     Folder::Label(l) => a.label_unread(l),
+                    Folder::Unified(q) if q.is_empty() => self.inbox_unread(),
                     _ => 0,
                 };
                 let open_subject = self.open.as_ref().and_then(|o| a.threads.get(o)).map(|t| if t.subject.is_empty() { "(no subject)".to_string() } else { t.subject.clone() });
                 match open_subject {
                     Some(s) => format!("{s} - {} - gmail-rs", a.info.email),
+                    None if self.folder.is_unified() => format!("{name}{} - gmail-rs", if unread > 0 { format!(" ({unread})") } else { String::new() }),
                     None if unread > 0 => format!("{name} ({unread}) - {} - gmail-rs", a.info.email),
                     None => format!("{name} - {} - gmail-rs", a.info.email),
                 }
@@ -1682,10 +2143,11 @@ impl crate::backend::App for App {
         }
         if !self.demo && !self.accts.is_empty() {
             // the shown account: changes every 20 s; the others' unread counts every minute
-            if let Some(a) = self.accts.get(self.cur) {
-                if t - a.last_poll > 20.0 && !a.polling && a.api.is_some() {
-                    let c = self.cur;
-                    self.poll(c);
+            // (with the combined inbox on screen every account is)
+            for i in 0..self.accts.len() {
+                let a = &self.accts[i];
+                if (i == self.cur || self.folder.is_unified()) && t - a.last_poll > 20.0 && !a.polling && a.api.is_some() {
+                    self.poll(i);
                 }
             }
             if t - self.last_poll_others > 60.0 {
@@ -1709,12 +2171,22 @@ impl crate::backend::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        self.pal = theme::pal(ctx.global_style().visuals.dark_mode);
+        self.pal = theme::pal(ctx.global_style().visuals.dark_mode, &self.s.colors);
+        crate::sys::title_bar(self.pal.dark, self.pal.bg, self.pal.text);
+        // keep the zoom (also changed with Ctrl+plus / Ctrl+minus / Ctrl+0) for next time
+        let z = ctx.zoom_factor();
+        if (z - self.s.zoom).abs() > 0.001 {
+            self.s.zoom = z;
+            self.s.save();
+        }
         self.hover_link = None;
         if self.accts.is_empty() {
             self.welcome_ui(ui);
         } else {
             self.keys();
+            if self.popup.is_none() {
+                self.dropped_and_pasted();
+            }
             self.main_ui(ui);
         }
         self.toasts_ui(&ctx);
@@ -1723,24 +2195,71 @@ impl crate::backend::App for App {
         self.update_title();
     }
 
+    /// The window is gone by now (see backend.rs). Nothing the user wrote or did may be lost:
+    /// finish what's on its way, send what was waiting out its "Undo" time, save open drafts.
+    /// Whatever can't be done (offline, say) stays on disk and is there at the next start.
     fn on_exit(&mut self) {
-        // send what's waiting now rather than dropping it
-        for p in &mut self.sends {
-            p.at = 0.0;
+        use crate::compose::{deliver, keep, store};
+        use std::sync::atomic::Ordering::SeqCst;
+        self.s.save();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let idle = self.hub.busy.load(SeqCst) == 0;
+            while let Ok(ev) = self.hub.rx.try_recv() {
+                self.answer(ev);
+            }
+            if idle || std::time::Instant::now() > end {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
         }
-        if !self.sends.is_empty() {
-            let pending = std::mem::take(&mut self.sends);
-            for p in pending {
-                let c = p.compose;
-                if let Some(api) = self.idx_of(&c.from.email).and_then(|i| self.accts[i].api.clone()) {
-                    let raw = crate::mime::build(&c.outgoing());
-                    let _ = api.send(&raw, c.thread.as_deref());
+        let mut todo: Vec<(Compose, bool)> = std::mem::take(&mut self.sends).into_iter().map(|p| (p.compose, true)).collect();
+        for c in std::mem::take(&mut self.composes) {
+            if c.is_blank() && c.draft_id.is_none() {
+                keep::remove(&c.key);
+            } else if c.dirty_since.is_some() || c.saving {
+                todo.push((c, false));
+            }
+        }
+        // big attachments on a slow connection get the time they need
+        let bytes: usize = todo.iter().map(|(c, _)| c.files.iter().map(|f| f.2.len()).sum::<usize>()).sum();
+        let end = end + std::time::Duration::from_secs(bytes as u64 / 50_000);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut waiting = 0;
+        let mut left = 0;
+        for (mut c, send) in todo {
+            if self.demo && send {
+                keep::remove(&c.key);
+                continue;
+            }
+            keep::save(&c);
+            let Some(api) = self.idx_of(&c.from.email).and_then(|i| self.accts[i].api.clone()) else {
+                left += 1;
+                continue;
+            };
+            let tx = tx.clone();
+            waiting += 1;
+            std::thread::spawn(move || {
+                let res = if send { deliver(&api, &mut c) } else { store(&api, &mut c) };
+                if res.is_err() {
+                    keep::save(&c);
                 }
+                let _ = tx.send((c.key.clone(), res.is_ok()));
+            });
+        }
+        for _ in 0..waiting {
+            match rx.recv_timeout(end.saturating_duration_since(std::time::Instant::now()).max(std::time::Duration::from_secs(5))) {
+                Ok((key, true)) => keep::remove(&key),
+                _ => left += 1,
             }
         }
         for a in &self.accts {
             mail::save_cache(a);
         }
-        self.s.save();
+        keep::flush();
+        if left > 0 && !self.demo {
+            let (what, it) = if left == 1 { ("A message wasn't".to_string(), "It's") } else { (format!("{left} messages weren't"), "They're") };
+            crate::notify::tell(&format!("{what} sent or saved"), &format!("{it} kept on this PC and will be there when you open gmail-rs again."));
+        }
     }
 }

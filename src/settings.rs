@@ -77,6 +77,44 @@ impl App {
                 ThemePref::Dark => egui::ThemePreference::Dark,
             });
         }
+        let mut colors = self.s.colors.clone();
+        let dark = self.pal.dark;
+        let accent = self.pal.accent;
+        let dim = self.pal.dim;
+        self.row(ui, "Colors:", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(12.0, 12.0);
+                for (id, name, _, _) in crate::theme::THEMES {
+                    if theme_card(ui, id, name, dark, colors == id, accent).clicked() {
+                        colors = id.to_string();
+                    }
+                }
+            });
+            ui.label(RichText::new("Each theme has a light and a dark version, picked by the setting above.").color(dim).size(12.0));
+        });
+        if colors != self.s.colors {
+            self.s.colors = colors;
+            crate::theme::setup_style(&ctx, &self.s.colors);
+            self.pal = crate::theme::pal(dark, &self.s.colors);
+        }
+        let mut zoom = self.s.zoom;
+        self.row(ui, "Zoom:", |ui| {
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt("zoom").height(520.0).selected_text(format!("{:.0}%", zoom * 100.0)).show_ui(ui, |ui| {
+                    for p in [67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250] {
+                        let z = p as f32 / 100.0;
+                        if ui.selectable_label((zoom - z).abs() < 0.005, format!("{p}%")).clicked() {
+                            zoom = z;
+                        }
+                    }
+                });
+                ui.label(RichText::new("Makes everything bigger or smaller. Also Ctrl + plus, Ctrl + minus, and Ctrl + 0 to reset.").color(dim).size(12.0));
+            });
+        });
+        if (zoom - self.s.zoom).abs() > 0.001 {
+            self.s.zoom = zoom;
+            ctx.set_zoom_factor(zoom);
+        }
         let mut d = self.s.density;
         self.row(ui, "Density:", |ui| {
             ui.horizontal(|ui| {
@@ -221,7 +259,7 @@ impl App {
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Sign out").clicked() {
-                        self.popup = Some(Popup::Confirm { text: format!("Sign out of {}?", info.email), act: Act::SignOut(i) });
+                        self.popup = Some(Popup::Confirm { text: format!("Sign out of {}?", info.email), ok: "Sign out".into(), act: Act::SignOut(i) });
                     }
                     if ui.button("Sign in again").clicked() {
                         self.acts.push(Act::SignIn);
@@ -272,18 +310,39 @@ impl App {
             }
         }
         let mut sound = self.s.notify_sound;
+        let mut def = self.s.sound.clone();
         self.row(ui, "Sound:", |ui| {
-            ui.checkbox(&mut sound, "Play the Windows notification sound");
+            ui.checkbox(&mut sound, "Play a sound for new mail");
+            ui.add_enabled_ui(sound, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Default sound:");
+                    sound_combo(ui, pal.dim, "sound_default", &mut def, None);
+                });
+                ui.label(RichText::new("Each account below can have its own sound, so you can tell them apart without looking.").color(pal.dim).size(12.0));
+            });
         });
         self.s.notify_sound = sound;
+        self.s.sound = def.clone();
         let emails: Vec<String> = self.accts.iter().map(|a| a.info.email.clone()).collect();
         for e in emails {
             let mut m = self.s.notify_mode(&e);
+            let mut own = self.s.account_sound.get(&e).cloned().unwrap_or_default();
             self.row(ui, &e, |ui| {
                 for mode in [NotifyMode::All, NotifyMode::Primary, NotifyMode::Important, NotifyMode::Off] {
                     ui.radio_value(&mut m, mode, mode.label());
                 }
+                ui.add_enabled_ui(sound && m != NotifyMode::Off, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Sound:");
+                        sound_combo(ui, pal.dim, &format!("sound_{e}"), &mut own, Some(&def));
+                    });
+                });
             });
+            if own.is_empty() {
+                self.s.account_sound.remove(&e);
+            } else {
+                self.s.account_sound.insert(e.clone(), own);
+            }
             if m != self.s.notify_mode(&e) {
                 self.s.notify.insert(e, m);
                 self.s.save();
@@ -291,4 +350,97 @@ impl App {
             }
         }
     }
+}
+
+/// A sound menu with a play button. `inherit` is the default sound, for accounts: the empty id
+/// means "same as the default".
+fn sound_combo(ui: &mut egui::Ui, dim: egui::Color32, salt: &str, cur: &mut String, inherit: Option<&str>) {
+    use crate::sounds;
+    let same = |d: &str| format!("Same as default ({})", sounds::name(d));
+    let shown = match inherit {
+        Some(d) if cur.is_empty() => same(d),
+        _ if cur.is_empty() => sounds::name(sounds::DEFAULT),
+        _ => sounds::name(cur),
+    };
+    let mut pick = false;
+    egui::ComboBox::from_id_salt(salt).selected_text(crate::bidi::wt(ui, shown)).width(260.0).height(520.0).show_ui(ui, |ui| {
+        ui.spacing_mut().button_padding.y = 3.0;
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.spacing_mut().interact_size.y = 26.0;
+        if let Some(d) = inherit {
+            if ui.selectable_value(cur, String::new(), same(d)).clicked() {
+                sounds::play(d);
+            }
+        }
+        ui.selectable_value(cur, sounds::NONE.to_string(), "No sound");
+        for g in sounds::groups() {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.add_space(10.0);
+                ui.label(RichText::new(g.name).size(11.0).strong().color(dim));
+            });
+            for c in &g.items {
+                if ui.selectable_value(cur, c.id.clone(), &c.name).clicked() {
+                    sounds::play(&c.id);
+                }
+            }
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.add_space(10.0);
+            ui.label(RichText::new("Your own").size(11.0).strong().color(dim));
+        });
+        if cur.starts_with("file:") {
+            let c = cur.clone();
+            ui.selectable_value(cur, c.clone(), crate::bidi::wt(ui, sounds::name(&c)));
+        }
+        if ui.selectable_label(false, "Choose a .wav fileâ€¦").clicked() {
+            pick = true;
+        }
+    });
+    if pick {
+        if let Some(p) = crate::sys::pick_wav() {
+            *cur = format!("file:{}", p.display());
+            sounds::play(cur);
+        }
+    }
+    let now = match (cur.is_empty(), inherit) {
+        (true, Some(d)) => d.to_string(),
+        (true, None) => sounds::DEFAULT.to_string(),
+        _ => cur.clone(),
+    };
+    if ui.add_enabled(now != sounds::NONE, egui::Button::new(format!("{}  Play", icon::PLAY))).on_hover_text("Listen to it").clicked() {
+        sounds::play(&now);
+    }
+}
+
+/// A small picture of the window in a theme: background, side bar, list rows, search, accent.
+fn theme_card(ui: &mut egui::Ui, id: &str, name: &str, dark: bool, on: bool, ring: egui::Color32) -> egui::Response {
+    use egui::{CornerRadius, Rect, Sense, Stroke, pos2};
+    let p = crate::theme::pal(dark, id);
+    let (r, resp) = ui.allocate_exact_size(vec2(112.0, 92.0), Sense::click());
+    let pic = Rect::from_min_size(r.min, vec2(112.0, 68.0));
+    let painter = ui.painter();
+    painter.rect_filled(pic, CornerRadius::same(10), p.bg);
+    // side bar: compose button + selected item
+    painter.rect_filled(Rect::from_min_size(pic.min + vec2(8.0, 8.0), vec2(26.0, 10.0)), CornerRadius::same(4), p.compose);
+    painter.rect_filled(Rect::from_min_size(pic.min + vec2(6.0, 24.0), vec2(30.0, 7.0)), CornerRadius::same(4), p.nav_on);
+    for i in 0..3 {
+        painter.rect_filled(Rect::from_min_size(pic.min + vec2(10.0, 36.0 + i as f32 * 8.0), vec2(20.0, 3.0)), CornerRadius::same(2), p.faint);
+    }
+    // search bar and the list panel
+    painter.rect_filled(Rect::from_min_size(pic.min + vec2(42.0, 7.0), vec2(48.0, 10.0)), CornerRadius::same(5), p.search);
+    painter.circle_filled(pos2(pic.right() - 11.0, pic.top() + 12.0), 5.0, p.accent);
+    let list = Rect::from_min_max(pic.min + vec2(42.0, 22.0), pic.max - vec2(6.0, 6.0));
+    painter.rect_filled(list, CornerRadius::same(5), p.panel);
+    for i in 0..4 {
+        let y = list.top() + 5.0 + i as f32 * 9.0;
+        let unread = i % 2 == 0;
+        painter.rect_filled(Rect::from_min_size(pos2(list.left() + 5.0, y), vec2(if unread { 40.0 } else { 34.0 }, 4.0)), CornerRadius::same(2), if unread { p.text } else { p.faint });
+    }
+    painter.rect_stroke(pic, CornerRadius::same(10), if on { Stroke::new(3.0, ring) } else if resp.hovered() { Stroke::new(2.0, p.line.gamma_multiply(1.5)) } else { Stroke::new(1.0, p.line) }, egui::StrokeKind::Outside);
+    let style = ui.style();
+    let txt = style.visuals.widgets.noninteractive.fg_stroke.color;
+    painter.text(pos2(r.center().x, pic.bottom() + 12.0), egui::Align2::CENTER_CENTER, name, crate::theme::font(13.0), if on { ring } else { txt });
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }

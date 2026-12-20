@@ -5,14 +5,15 @@
 No Electron, no browser engine, no GPU driver: one `gmail-rs.exe` that opens instantly and uses about **25 MB of RAM**, plus a **3 MB** background helper for notifications.
 
 - 📬 Gmail's layout: opens in **All Mail**, labels with colors, Inbox, Starred, Important, Sent, Drafts, Spam, Trash, search with Gmail's operators. Inbox tabs (Primary, Promotions, Social, Updates), importance markers and the "Inbox" chip are there if you want them (Settings), off by default
-- 👥 **Several accounts at once**: switch with one click on their avatars in the top bar (each shows its unread count) or with **Ctrl+1…9**
-- 🔔 **Notifications for every signed-in account**, even when the window is closed, with **Archive** and **Mark as read** buttons. Clicking one opens that message in the right account
+- 👥 **Several accounts at once**: switch with one click on their avatars in the top bar (each shows its unread count) or with **Ctrl+1…9**, or read them together in **All inboxes**, one list with each account's picture on its mail (search there looks in every account)
+- 🔔 **Notifications for every signed-in account**, even when the window is closed, with **Archive** and **Mark as read** buttons. Clicking one opens that message in the right account. Over 60 notification sounds, and each account can have its own
 - ✉️ Real HTML mail: tables, images, buttons, links, quoted text folded behind "•••", dark mode that keeps newsletters readable
-- ✍️ Compose, reply, reply all and forward, with attachments, Cc/Bcc, address suggestions, autosaved drafts and **Undo send**
-- ↩️ Undo for archive, delete, spam and label changes
+- 🎨 16 color themes (Ocean, Forest, Sunset, Grape, Sepia, pure Black for OLED…), each in light and dark, following Windows or set by hand, and zoom for a bigger or smaller look
+- ✍️ Compose, reply, reply all and forward, with bold, italic, links and lists, attachments (drag files in, or paste a screenshot), Cc/Bcc, address suggestions, autosaved drafts and **Undo send**. It asks before sending without a subject or a file you wrote about, and nothing is lost if you close the window right after typing or while offline
+- ↩️ Undo for archive, delete, spam, label changes and discarded drafts
 - ↔️ Real right-to-left support for Hebrew and Arabic, including mixed Hebrew/English lines, in the list, messages, menus and while typing
 - ✨ Smooth motion: popups and dialogs spring in and out, buttons dip when pressed, pages slide and fade (follows Windows' "Animation effects" setting)
-- ⌨️ The Gmail keyboard shortcuts you already know (c, r, a, f, e, #, s, u, j/k, /, g then i, ? for the list)
+- ⌨️ The Gmail keyboard shortcuts you already know (c, r, a, f, e, #, s, u, j/k, /, g then i, ? for the list), plus the arrow keys and Shift+click to select a range
 - 🔒 Your mail goes only between your PC and Google, through your own OAuth client
 
 `gmail-rs.exe --demo` shows made-up mail for three fake accounts (one in Hebrew) and needs no Google account.
@@ -36,12 +37,15 @@ You can also set `GMAIL_CLIENT_ID` and `GMAIL_CLIENT_SECRET` as environment vari
 
 Turning notifications on (Settings → Notifications, on by default) starts `gmail-rs.exe --background`, a tray helper that checks every account every 30 seconds and starts with Windows. Per account you can choose all new mail, Primary only (default), important only, or none.
 
+Sounds: Windows' own notification sounds, 22 small sounds built into gmail-rs (chime, marimba, bubble, coin…), the .wav files that come with Windows, or any .wav of your own. Pick a default and give any account its own sound, so you can tell which inbox got mail without looking.
+
 ## Where things are
 
 | | |
 |---|---|
 | Settings, accounts list | `%APPDATA%\gmail-rs\settings.json` |
 | Sign-in tokens | Windows Credential Manager, `gmail-rs` |
+| Messages not yet saved or sent | `%APPDATA%\gmail-rs\unsaved` (removed once Gmail has them) |
 | Cached labels, first All Mail page, images | `%LOCALAPPDATA%\gmail-rs\cache` |
 
 ## Build

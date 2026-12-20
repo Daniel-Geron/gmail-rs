@@ -371,8 +371,10 @@ pub struct Outgoing {
     pub cc: String,
     pub bcc: String,
     pub subject: String,
-    /// plain text the user typed
+    /// what the user typed
     pub body: String,
+    /// its bold, links, lists…
+    pub rich: crate::rich::Rich,
     /// quoted earlier message as HTML (replies and forwards), appended under the text
     pub quote_html: Option<String>,
     pub quote_text: Option<String>,
@@ -424,11 +426,76 @@ pub fn mime_for(name: &str) -> &'static str {
     }
 }
 
+/// One typed line as HTML the way Gmail's composer writes it: extra spaces and tabs kept
+/// (HTML would squeeze them into one), web addresses and email addresses made into links.
+pub fn line_html(line: &str, at_start: bool) -> String {
+    let esc = crate::html::escape;
+    let mut out = String::new();
+    let mut at_start = at_start;
+    let mut rest = line;
+    while !rest.is_empty() {
+        let ws = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+        if ws > 0 {
+            let mut n = 0;
+            for c in rest[..ws].chars() {
+                n += if c == '\t' { 4 } else { 1 };
+            }
+            // a single space between words stays a space; anything more is kept with &nbsp;
+            for i in 0..n {
+                out.push_str(if !at_start && i == 0 && (n == 1 || i < n - 1) { " " } else { "&nbsp;" });
+            }
+            rest = &rest[ws..];
+            continue;
+        }
+        at_start = false;
+        let end = rest.find([' ', '\t']).unwrap_or(rest.len());
+        let word = &rest[..end];
+        rest = &rest[end..];
+        // leave trailing punctuation outside the link ("see example.com." -> link + ".")
+        let core = word.trim_end_matches(|c: char| ".,;:!?)]}'\"".contains(c));
+        let tail = &word[core.len()..];
+        let lower = core.to_ascii_lowercase();
+        let href = if lower.starts_with("http://") || lower.starts_with("https://") {
+            Some(core.to_string())
+        } else if lower.starts_with("www.") && core.len() > 5 {
+            Some(format!("http://{core}"))
+        } else if let Some((user, host)) = core.split_once('@') {
+            let ok = !user.is_empty() && host.contains('.') && !host.starts_with('.') && !host.ends_with('.') && !core.contains(['<', '>', '/', '(', ')']);
+            ok.then(|| format!("mailto:{core}"))
+        } else {
+            None
+        };
+        match href {
+            Some(h) if !core.is_empty() => {
+                out.push_str(&format!("<a href=\"{}\">{}</a>{}", esc(&h), esc(core), esc(tail)));
+            }
+            _ => out.push_str(&esc(word)),
+        }
+    }
+    out
+}
+
+/// Escaped text with its extra spaces kept, and nothing turned into a link.
+pub fn spaces_html(s: &str, at_start: bool) -> String {
+    let mut out = String::new();
+    let mut gap = at_start;
+    for c in s.chars() {
+        if c == ' ' {
+            out.push_str(if gap { "&nbsp;" } else { " " });
+            gap = true;
+        } else {
+            out.push_str(&crate::html::escape(&c.to_string()));
+            gap = false;
+        }
+    }
+    out
+}
+
 /// The typed text as HTML (line breaks kept, links made clickable, right-to-left lines marked).
 pub fn text_to_html(s: &str) -> String {
     let mut out = String::new();
     for line in s.split('\n') {
-        let esc = crate::html::escape(line);
+        let esc = line_html(line, true);
         let dir = if crate::bidi::starts_rtl(line) { " dir=\"rtl\"" } else { "" };
         if line.trim().is_empty() {
             out.push_str("<div><br></div>");
@@ -463,12 +530,12 @@ pub fn build(o: &Outgoing) -> Vec<u8> {
     h += &format!("Date: {}\r\n", chrono::Local::now().to_rfc2822());
     h += "MIME-Version: 1.0\r\n";
 
-    let mut text = o.body.replace("\r\n", "\n");
+    let mut text = o.rich.plain(&o.body);
     if let Some(q) = &o.quote_text {
         text.push_str("\n\n");
         text.push_str(q);
     }
-    let mut html = format!("<div dir=\"auto\">{}</div>", text_to_html(&o.body.replace("\r\n", "\n")));
+    let mut html = format!("<div dir=\"auto\">{}</div>", o.rich.html(&o.body));
     if let Some(q) = &o.quote_html {
         html.push_str("<br>");
         html.push_str(q);
@@ -508,6 +575,17 @@ mod tests {
     fn words() {
         assert_eq!(decode_words("=?UTF-8?B?16nXnNeV150=?="), "שלום");
         assert_eq!(decode_words("=?iso-8859-1?Q?caf=E9?= time"), "café time");
+    }
+    #[test]
+    fn typed_text_to_html() {
+        assert_eq!(line_html("hi there", true), "hi there");
+        assert_eq!(line_html("a   b", true), "a &nbsp;&nbsp;b");
+        assert_eq!(line_html("  indented", true), "&nbsp;&nbsp;indented");
+        assert_eq!(line_html("see https://example.com/x?a=1&b=2.", true), "see <a href=\"https://example.com/x?a=1&amp;b=2\">https://example.com/x?a=1&amp;b=2</a>.");
+        assert_eq!(line_html("www.google.com", true), "<a href=\"http://www.google.com\">www.google.com</a>");
+        assert_eq!(line_html("mail dana@example.com, thanks", true), "mail <a href=\"mailto:dana@example.com\">dana@example.com</a>, thanks");
+        assert_eq!(line_html("<b>not bold</b>", true), "&lt;b&gt;not bold&lt;/b&gt;");
+        assert_eq!(line_html("שלום עולם", true), "שלום עולם");
     }
     #[test]
     fn addresses() {

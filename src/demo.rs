@@ -12,7 +12,23 @@ pub fn accounts() -> Vec<AccountInfo> {
         // a Hebrew account, for checking right-to-left and mixed text everywhere
         AccountInfo { email: "yotam.cohen@gmail.com".into(), name: "יותם כהן".into(), picture: String::new() },
     ]
+    .into_iter()
+    // GMAIL_DEMO_ACCOUNTS=10 adds more, for checking the account bar and switcher with many
+    .chain(EXTRA.iter().take(std::env::var("GMAIL_DEMO_ACCOUNTS").ok().and_then(|n| n.parse::<usize>().ok()).unwrap_or(0).saturating_sub(3)).map(|(e, n)| AccountInfo { email: e.to_string(), name: n.to_string(), picture: String::new() }))
+    .collect()
 }
+
+const EXTRA: [(&str, &str); 9] = [
+    ("alex.games@gmail.com", "Alex Games"),
+    ("morgan.studio@gmail.com", "Morgan Studio"),
+    ("alex.shop@gmail.com", "Alex Morgan"),
+    ("hello@northwind.dev", "Northwind"),
+    ("alex.school@gmail.com", "Alex M."),
+    ("dana.levi@gmail.com", "דנה לוי"),
+    ("alex.backup@gmail.com", "Alex Backup"),
+    ("lists.alex@gmail.com", "Alex (lists)"),
+    ("alex.old@gmail.com", "Alex Morgan"),
+];
 
 fn label(id: &str, name: &str, system: bool, unread: u32, total: u32, color: Option<(&str, &str)>) -> Label {
     Label {
@@ -134,6 +150,17 @@ fn all(acct: usize) -> Vec<ThreadSummary> {
     let mut v = vec![];
     for (set, p) in [(PRIMARY, "p"), (PROMOS, "r"), (SOCIAL, "s"), (UPDATES, "u")] {
         v.extend(set.iter().enumerate().map(|(i, t)| summary(i, t, p, ("Alex Morgan", "alex.morgan@gmail.com"))));
+    }
+    // ids are unique in Gmail, so the same mail in another account needs other ones (and is a
+    // bit older there)
+    if acct > 2 {
+        for t in &mut v {
+            t.id = format!("{}@{acct}", t.id);
+            for m in &mut t.messages {
+                m.id = format!("{}@{acct}", m.id);
+                m.date -= acct as i64 * 7 * 60_000;
+            }
+        }
     }
     v
 }

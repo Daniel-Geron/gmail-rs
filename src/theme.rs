@@ -69,6 +69,7 @@ pub mod icon {
     pub const KEYBOARD: &str = "\u{E765}";
     pub const ADD: &str = "\u{E710}";
     pub const SWITCH: &str = "\u{E8AB}";
+    pub const PLAY: &str = "\u{E768}";
 }
 
 #[derive(Clone, Copy)]
@@ -110,7 +111,7 @@ pub const fn hex(v: u32) -> Color32 {
     Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
 }
 
-pub fn pal(dark: bool) -> Pal {
+fn gmail(dark: bool) -> Pal {
     if dark {
         Pal {
             dark,
@@ -171,6 +172,131 @@ pub fn pal(dark: bool) -> Pal {
             tooltip_text: hex(0xffffff),
             field: hex(0xffffff),
         }
+    }
+}
+
+
+/// Color themes. Each has a light and a dark version, so "Same as Windows" keeps working.
+/// (id, name, hue in degrees, how colorful 0..1)
+pub const THEMES: [(&str, &str, f32, f32); 16] = [
+    ("default", "Gmail", 0.0, 0.0),
+    ("ocean", "Ocean", 198.0, 1.0),
+    ("sky", "Sky", 210.0, 0.7),
+    ("teal", "Teal", 178.0, 0.9),
+    ("mint", "Mint", 155.0, 0.8),
+    ("forest", "Forest", 130.0, 0.75),
+    ("lime", "Lime", 85.0, 0.7),
+    ("amber", "Amber", 40.0, 1.0),
+    ("sunset", "Sunset", 18.0, 1.0),
+    ("cherry", "Cherry", 352.0, 0.9),
+    ("rose", "Rose", 330.0, 0.8),
+    ("grape", "Grape", 285.0, 0.85),
+    ("lavender", "Lavender", 258.0, 0.75),
+    ("sepia", "Sepia", 35.0, 0.45),
+    ("slate", "Slate", 215.0, 0.3),
+    ("graphite", "Black", 0.0, 0.0),
+];
+
+pub fn theme_name(id: &str) -> &'static str {
+    THEMES.iter().find(|t| t.0 == id).map(|t| t.1).unwrap_or("Gmail")
+}
+
+fn hsl(h: f32, s: f32, l: f32) -> Color32 {
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s.clamp(0.0, 1.0);
+    let hp = (h.rem_euclid(360.0)) / 60.0;
+    let x = c * (1.0 - (hp % 2.0 - 1.0).abs());
+    let (r, g, b) = match hp as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = l - c / 2.0;
+    let f = |v: f32| ((v + m).clamp(0.0, 1.0) * 255.0).round() as u8;
+    Color32::from_rgb(f(r), f(g), f(b))
+}
+
+/// Blend two colors (t = 0 gives `a`).
+pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()))
+}
+
+pub fn pal(dark: bool, theme: &str) -> Pal {
+    let Some(&(id, _, h, k)) = THEMES.iter().find(|t| t.0 == theme) else { return gmail(dark) };
+    if id == "default" {
+        return gmail(dark);
+    }
+    // "Black": pure black in dark mode (nice on OLED), plain greys in light mode
+    let black = id == "graphite";
+    let s = |v: f32| v * k;
+    let base = gmail(dark);
+    if dark {
+        let p = Pal {
+            dark,
+            bg: hsl(h, s(0.35), 0.075),
+            panel: hsl(h, s(0.25), 0.12),
+            line: hsl(h, s(0.12), 0.24),
+            text: hsl(h, s(0.15), 0.91),
+            dim: hsl(h, s(0.10), 0.79),
+            faint: hsl(h, s(0.06), 0.57),
+            hover: hsl(h, s(0.22), 0.18),
+            nav_on: hsl(h, s(0.75), 0.25),
+            nav_on_text: hsl(h, s(0.9), 0.88),
+            compose: hsl(h, s(0.45), 0.24),
+            compose_text: hsl(h, s(0.15), 0.92),
+            search: hsl(h, s(0.22), 0.16),
+            search_focus: hsl(h, s(0.16), 0.19),
+            row_read: hsl(h, s(0.25), 0.12),
+            row_unread: hsl(h, s(0.24), 0.165),
+            row_selected: hsl(h, s(0.75), 0.25),
+            accent: if k > 0.0 { hsl(h, 0.85, 0.80) } else { hex(0xe3e3e3) },
+            accent_text: if k > 0.0 { hsl(h, 0.9, 0.14) } else { hex(0x111111) },
+            link: if k > 0.0 { hsl(h, 0.85, 0.72) } else { base.link },
+            chip: hsl(h, s(0.12), 0.24),
+            tooltip: hsl(h, s(0.15), 0.91),
+            tooltip_text: hsl(h, s(0.25), 0.12),
+            field: hsl(h, s(0.22), 0.16),
+            ..base
+        };
+        if black {
+            return Pal { bg: hex(0x000000), panel: hex(0x000000), row_read: hex(0x000000), row_unread: hex(0x121212), hover: hex(0x1a1a1a), search: hex(0x141414), field: hex(0x141414), compose: hex(0x1e1e1e), line: hex(0x2a2a2a), ..p };
+        }
+        p
+    } else {
+        let p = Pal {
+            dark,
+            bg: hsl(h, s(0.65), 0.925),
+            panel: hsl(h, s(0.5), 0.995),
+            line: hsl(h, s(0.3), 0.85),
+            text: hsl(h, s(0.25), 0.12),
+            dim: hsl(h, s(0.12), 0.28),
+            faint: hsl(h, s(0.08), 0.46),
+            hover: hsl(h, s(0.5), 0.895),
+            nav_on: hsl(h, s(0.85), 0.81),
+            nav_on_text: hsl(h, s(0.9), 0.15),
+            compose: hsl(h, s(0.9), 0.78),
+            compose_text: hsl(h, s(0.9), 0.12),
+            search: hsl(h, s(0.6), 0.895),
+            search_focus: hsl(h, s(0.5), 0.995),
+            row_read: hsl(h, s(0.6), 0.955),
+            row_unread: hsl(h, s(0.5), 0.995),
+            row_selected: hsl(h, s(0.9), 0.80),
+            accent: if k > 0.0 { hsl(h, 0.85, 0.38) } else { hex(0x1f1f1f) },
+            accent_text: hex(0xffffff),
+            link: if k > 0.0 { hsl(h, 0.85, 0.36) } else { base.link },
+            chip: hsl(h, s(0.4), 0.88),
+            tooltip: hsl(h, s(0.15), 0.24),
+            tooltip_text: hex(0xffffff),
+            field: hsl(h, s(0.5), 0.995),
+            ..base
+        };
+        if black {
+            return Pal { nav_on: hex(0xdddddd), nav_on_text: hex(0x111111), compose: hex(0x1f1f1f), compose_text: hex(0xffffff), row_selected: hex(0xd6d6d6), ..p };
+        }
+        p
     }
 }
 
@@ -290,9 +416,9 @@ pub fn setup_fonts(ctx: &egui::Context) {
 }
 
 
-pub fn setup_style(ctx: &egui::Context) {
+pub fn setup_style(ctx: &egui::Context, colors: &str) {
     for theme in [Theme::Light, Theme::Dark] {
-        let p = pal(theme == Theme::Dark);
+        let p = pal(theme == Theme::Dark, colors);
         ctx.style_mut_of(theme, |s| {
             s.text_styles = [
                 (TextStyle::Small, font(12.0)),
@@ -312,11 +438,11 @@ pub fn setup_style(ctx: &egui::Context) {
             let v = &mut s.visuals;
             v.dark_mode = p.dark;
             v.panel_fill = p.bg;
-            v.window_fill = if p.dark { hex(0x2d2e30) } else { hex(0xffffff) };
+            v.window_fill = if p.dark { mix(p.panel, p.line, 0.35) } else { p.panel };
             v.extreme_bg_color = p.field;
             v.faint_bg_color = p.hover;
             v.hyperlink_color = p.link;
-            v.selection.bg_fill = if p.dark { hex(0x264f78) } else { hex(0xbcd7f5) };
+            v.selection.bg_fill = if p.dark { mix(p.panel, p.accent, 0.35) } else { mix(p.panel, p.accent, 0.25) };
             v.selection.stroke = Stroke::new(1.0, p.accent);
             v.text_cursor.stroke = Stroke::new(2.0, p.text);
             v.window_corner_radius = CornerRadius::same(16);

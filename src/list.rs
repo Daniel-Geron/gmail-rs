@@ -2,6 +2,7 @@
 
 use crate::app::{Act, App, Popup};
 use crate::bidi::Tip;
+use crate::compose::Kind;
 use crate::config::Density;
 use crate::mail::Folder;
 use crate::model::*;
@@ -27,10 +28,10 @@ impl App {
         }
         // "All 50 conversations on this page are selected. Select all N"
         let ids = self.thread_ids_in_view();
-        if !ids.is_empty() && ids.iter().all(|id| self.selected.contains(id)) && ids.len() > 1 {
+        if !ids.is_empty() && ids.iter().all(|id| self.selected.contains(id)) && ids.len() > 1 && !self.folder.is_unified() {
             let (est, more) = self.list().map_or((0, false), |l| (l.est, l.next.is_some()));
             ui.vertical_centered(|ui| {
-                egui::Frame::new().fill(if pal.dark { hex(0x2d2e30) } else { hex(0xf1f3f4) }).inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
+                egui::Frame::new().fill(pal.hover).inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         if self.all_matching {
@@ -64,20 +65,28 @@ impl App {
                 ui.add_space(40.0);
                 ui.vertical_centered(|ui| {
                     let text = match &self.folder {
-                        Folder::Search(_) => "No messages matched your search. Try using search options such as sender, date, size and more.".to_string(),
+                        f if f.searched().is_some() => "No messages matched your search. Try using search options such as sender, date, size and more.".to_string(),
                         Folder::Label(l) if l == SPAM => "Hooray, no spam here!".into(),
                         Folder::Label(l) if l == TRASH => "No conversations in Trash.".into(),
                         Folder::Label(l) if l == STARRED => "No starred messages. Stars let you give messages a special status to make them easier to find. To star a message, click on the star outline beside any message or conversation.".into(),
                         Folder::Inbox if !self.tabs_on() => "Your inbox is empty.".into(),
                         Folder::Tab(_) | Folder::Inbox => "Your Primary tab is empty.".into(),
                         Folder::All => "No conversations.".into(),
-                        f => format!("There are no conversations with this label."),
+                        Folder::Unified(_) => "All your inboxes are empty.".into(),
+                        _ => "There are no conversations with this label.".into(),
                     };
                     ui.set_max_width(520.0);
                     ui.label(crate::bidi::wt(ui, RichText::new(text).color(pal.dim)));
                 });
             }
             return;
+        }
+        if let Some(e) = list.error.as_ref().filter(|_| self.folder.is_unified()) {
+            // the others are shown; say which ones are missing
+            ui.horizontal(|ui| {
+                ui.add_space(16.0);
+                ui.label(crate::bidi::wt(ui, RichText::new(e).color(pal.red).size(13.0)));
+            });
         }
         if self.folder.is_trash_or_spam() {
             let label = match &self.folder {
@@ -89,7 +98,7 @@ impl App {
                 let msg = if label == TRASH { "Messages that have been in Trash more than 30 days will be automatically deleted." } else { "Messages that have been in Spam more than 30 days will be automatically deleted." };
                 ui.label(crate::bidi::wt(ui, RichText::new(msg).color(pal.dim).size(13.0)));
                 if ui.add(egui::Button::new(crate::bidi::wt(ui, RichText::new(if label == TRASH { "Empty Trash now" } else { "Delete all spam messages now" }).color(pal.link).size(13.0))).frame(false)).clicked() {
-                    self.popup = Some(Popup::Confirm { text: "This action will affect all conversations in this folder. Are you sure you want to continue?".into(), act: Act::EmptyFolder(label.clone()) });
+                    self.popup = Some(Popup::Confirm { text: "This action will affect all conversations in this folder. Are you sure you want to continue?".into(), ok: "Delete all".into(), act: Act::EmptyFolder(label.clone()) });
                 }
             });
             crate::widgets::hline(ui, pal.line);
@@ -99,21 +108,62 @@ impl App {
             Density::Comfortable => 40.0,
             Density::Compact => 32.0,
         };
-        let mut scroll = egui::ScrollArea::vertical().id_salt(("list", self.cur, format!("{:?}", self.folder))).auto_shrink([false, false]);
+        let mut scroll = egui::ScrollArea::vertical().id_salt(("list", if self.folder.is_unified() { usize::MAX } else { self.cur }, format!("{:?}", self.folder))).auto_shrink([false, false]);
         if self.list_scroll_top {
             self.list_scroll_top = false;
             scroll = scroll.vertical_scroll_offset(0.0);
         }
-        let me = self.me();
-        let labels = self.acct().map(|a| a.labels.clone()).unwrap_or_default();
-        let label_map: HashMap<String, Label> = labels.into_iter().map(|l| (l.id.clone(), l)).collect();
+        // per account: its address and labels (the combined inbox shows several)
+        let people: Vec<(String, HashMap<String, Label>)> = self.accts.iter().map(|a| (a.info.email.to_lowercase(), a.labels.iter().map(|l| (l.id.clone(), l.clone())).collect())).collect();
+        let owners = self.merged_from.clone();
+        let unified = self.folder.is_unified();
+        // before show_rows: it adds the spacing to every row's height, and the list would jump
+        // by that much whenever a row scrolled out
+        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         scroll.show_rows(ui, row_h, list.threads.len(), |ui, range| {
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+            let by = std::mem::take(&mut self.list_scroll);
+            if by != 0.0 {
+                ui.scroll_with_delta(vec2(0.0, -by));
+            }
+            if std::mem::take(&mut self.show_cursor) {
+                if let Some(c) = self.cursor {
+                    let top = ui.max_rect().top() + (c as f32 - range.start as f32) * row_h;
+                    ui.scroll_to_rect(Rect::from_min_size(pos2(ui.max_rect().left(), top), vec2(10.0, row_h)), None);
+                }
+            }
             for i in range {
                 let t = &list.threads[i];
-                self.row_ui(ui, i, t, row_h, &me, &label_map, narrow);
+                let own = if unified { owners.get(i).copied().unwrap_or(self.cur) } else { self.cur };
+                let Some((me, labels)) = people.get(own) else { continue };
+                self.row_ui(ui, i, t, row_h, me, labels, narrow, unified.then_some(own));
             }
         });
+    }
+
+    /// Checks or unchecks a row; with Shift, everything from the last one to it.
+    fn pick(&mut self, i: usize, shift: bool) {
+        let ids = self.thread_ids_in_view();
+        let Some(id) = ids.get(i) else { return };
+        match self.anchor.or(self.cursor).filter(|a| shift && *a < ids.len()) {
+            Some(a) => {
+                let on = !self.selected.contains(id);
+                for id in &ids[a.min(i)..=a.max(i)] {
+                    if on {
+                        self.selected.insert(id.clone());
+                    } else {
+                        self.selected.remove(id);
+                    }
+                }
+            }
+            None => {
+                if !self.selected.remove(id) {
+                    self.selected.insert(id.clone());
+                }
+            }
+        }
+        self.all_matching = false;
+        self.anchor = Some(i);
     }
 
     fn spinner(&self, ui: &mut egui::Ui) {
@@ -216,10 +266,8 @@ impl App {
         let plural = |one: &str, many: &str| if n == 1 { one.to_string() } else { format!("{n} {many}") };
         let in_trash = matches!(&self.folder, Folder::Label(l) if l == TRASH);
         let in_spam = matches!(&self.folder, Folder::Label(l) if l == SPAM);
-        if let Some(home) = self.folder.home_label().map(String::from).filter(|_| !in_trash && !in_spam) {
-            if icon_btn(ui, icon::ARCHIVE, "Archive", 15.0, c).clicked() {
-                self.acts.push(Act::Modify { ids: ids.clone(), add: vec![], remove: vec![home], toast: Some(plural("Conversation archived.", "conversations archived.")), drop: true, undo: true });
-            }
+        if !in_trash && !in_spam && self.any_has(&ids, INBOX) && icon_btn(ui, icon::ARCHIVE, "Archive (e)", 15.0, c).clicked() {
+            self.acts.push(Act::Archive(ids.clone()));
         }
         if in_spam {
             if ui.button("Not spam").clicked() {
@@ -239,7 +287,7 @@ impl App {
             self.acts.push(Act::Trash(ids.clone()));
         }
         ui.add_space(8.0);
-        let any_unread = self.acct().is_some_and(|a| a.lists.values().flat_map(|l| l.threads.iter()).filter(|t| ids.contains(&t.id)).any(|t| t.unread()));
+        let any_unread = self.any_has(&ids, UNREAD);
         if any_unread {
             if icon_btn(ui, icon::READ, "Mark as read", 15.0, c).clicked() {
                 self.acts.push(Act::Modify { ids: ids.clone(), add: vec![], remove: vec![UNREAD.into()], toast: None, drop: false, undo: false });
@@ -260,6 +308,13 @@ impl App {
         let more = icon_btn(ui, icon::MORE_V, "More", 15.0, c);
         egui::Popup::menu(&more).show(|ui| {
             ui.set_min_width(220.0);
+            // in a label's view: out of that label
+            if let Some(l) = self.folder.home_label().filter(|h| *h != INBOX && !in_trash && !in_spam).and_then(|h| self.acct()?.labels.iter().find(|l| l.id == h)).cloned() {
+                if ui.button(crate::bidi::wt(ui, format!("Remove label \"{}\" (y)", l.name))).clicked() {
+                    self.acts.push(Act::Modify { ids: ids.clone(), add: vec![], remove: vec![l.id], toast: Some(format!("Removed from \"{}\".", l.name)), drop: true, undo: true });
+                }
+                ui.separator();
+            }
             if ui.button("Mark as important").clicked() {
                 self.acts.push(Act::Modify { ids: ids.clone(), add: vec![IMPORTANT.into()], remove: vec![], toast: Some("Marked as important.".into()), drop: false, undo: false });
             }
@@ -323,7 +378,7 @@ impl App {
                     let f = egui::TextFormat::simple(font(12.0), pal.dim);
                     for (k, n) in names.iter().enumerate() {
                         if k > 0 {
-                            job.append(", ", 0.0, f.clone());
+                            crate::bidi::append_isolated(&mut job, ", ", &f);
                         }
                         crate::bidi::append_isolated(&mut job, n, &f);
                     }
@@ -345,7 +400,7 @@ impl App {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn row_ui(&mut self, ui: &mut egui::Ui, i: usize, t: &ThreadSummary, h: f32, me: &str, labels: &HashMap<String, Label>, narrow: bool) {
+    fn row_ui(&mut self, ui: &mut egui::Ui, i: usize, t: &ThreadSummary, h: f32, me: &str, labels: &HashMap<String, Label>, narrow: bool, owner: Option<usize>) {
         let pal = self.pal;
         let w = ui.available_width();
         let (r, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click_and_drag());
@@ -355,7 +410,7 @@ impl App {
         let hovered = resp.hovered() || resp.context_menu_opened();
         let mut fill = if selected || open { pal.row_selected } else if unread { pal.row_unread } else { pal.row_read };
         if open && !selected {
-            fill = if pal.dark { hex(0x2d3a4b) } else { hex(0xd3e3fd) };
+            fill = if pal.dark { crate::theme::mix(pal.panel, pal.nav_on, 0.55) } else { pal.nav_on };
         }
         ui.painter().rect_filled(r, 0.0, fill);
         if hovered {
@@ -363,7 +418,7 @@ impl App {
             ui.painter().rect_filled(Rect::from_min_max(r.left_bottom() - vec2(0.0, 1.0), r.right_bottom()), 0.0, Color32::from_black_alpha(if pal.dark { 120 } else { 40 }));
             ui.painter().rect_filled(Rect::from_min_max(r.left_top(), r.right_top() + vec2(0.0, 1.0)), 0.0, Color32::from_black_alpha(if pal.dark { 90 } else { 20 }));
         } else {
-            ui.painter().hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1.0, if pal.dark { hex(0x2b2b2b) } else { hex(0xeceff1) }));
+            ui.painter().hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1.0, crate::theme::mix(pal.panel, pal.line, 0.55)));
         }
         if self.cursor == Some(i) {
             ui.painter().rect_filled(Rect::from_min_size(r.left_top(), vec2(3.0, h)), 0.0, pal.accent);
@@ -373,9 +428,8 @@ impl App {
         // checkbox
         let cb = Rect::from_center_size(pos2(x + 14.0, cy), vec2(32.0, 32.0));
         if icon_at(ui, cb, Id::new(("cb", &t.id)), if selected { icon::BOX_CHECKED } else { icon::BOX }, "Select", 15.0, if selected { pal.text } else { pal.faint }, pal.hover).clicked() {
-            if !self.selected.remove(&t.id) {
-                self.selected.insert(t.id.clone());
-            }
+            let shift = ui.input(|i| i.modifiers.shift);
+            self.pick(i, shift);
         }
         x += 32.0;
         // star
@@ -396,6 +450,17 @@ impl App {
             }
             x += 30.0;
         }
+        // the combined inbox: whose mail this is
+        if let Some(a) = owner.and_then(|o| self.accts.get(o)) {
+            let info = a.info.clone();
+            let ar = Rect::from_center_size(pos2(x + 12.0, cy), vec2(22.0, 22.0));
+            crate::widgets::avatar(ui, &mut self.images, ar, &info.name, &info.email, &info.picture);
+            let over = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| ar.expand(3.0).contains(p)) && hovered;
+            if over {
+                resp.clone().tip(&info.email);
+            }
+            x += 32.0;
+        }
         // senders
         let sender_w = if narrow { (r.right() - x - 80.0).max(60.0) } else { 168.0 };
         let (parts, n, draft) = if matches!(&self.folder, Folder::Label(l) if l == SENT) {
@@ -409,13 +474,13 @@ impl App {
         let mut job = egui::text::LayoutJob::default();
         for (k, (name, unread_part)) in parts.iter().enumerate() {
             if k > 0 {
-                job.append(", ", 0.0, egui::TextFormat::simple(font(14.0), pal.dim));
+                crate::bidi::append_isolated(&mut job, ", ", &egui::TextFormat::simple(font(14.0), pal.dim));
             }
             let f = if *unread_part { bold(14.0) } else { font(14.0) };
             crate::bidi::append_isolated(&mut job, name, &egui::TextFormat::simple(f, if *unread_part || unread { pal.text } else { pal.dim }));
         }
         if draft {
-            job.append(if parts.is_empty() { "" } else { ", " }, 0.0, egui::TextFormat::simple(font(14.0), pal.dim));
+            crate::bidi::append_isolated(&mut job, if parts.is_empty() { "" } else { ", " }, &egui::TextFormat::simple(font(14.0), pal.dim));
             job.append("Draft", 0.0, egui::TextFormat::simple(font(14.0), pal.red));
         }
         if n > 1 {
@@ -432,9 +497,8 @@ impl App {
         let show_actions = hovered && self.s.hover_actions && !narrow;
         if show_actions {
             let mut ax = right - 16.0;
-            let home = self.folder.home_label().map(String::from);
             let mut acts: Vec<(&str, &str, u8)> = vec![];
-            if home.is_some() && !self.folder.is_trash_or_spam() {
+            if t.has(INBOX) && !self.folder.is_trash_or_spam() {
                 acts.push((icon::ARCHIVE, "Archive", 0));
             }
             acts.push((icon::DELETE, if self.folder.is_trash_or_spam() { "Delete forever" } else { "Delete" }, 1));
@@ -444,7 +508,7 @@ impl App {
                 if icon_at(ui, ar, Id::new(("ra", &t.id, k)), ic, tip, 15.0, pal.dim, pal.hover).clicked() {
                     let ids = vec![t.id.clone()];
                     match k {
-                        0 => self.acts.push(Act::Modify { ids, add: vec![], remove: vec![home.clone().unwrap_or_default()], toast: Some("Conversation archived.".into()), drop: true, undo: true }),
+                        0 => self.acts.push(Act::Archive(ids)),
                         1 if self.folder.is_trash_or_spam() => self.acts.push(Act::DeleteForever(ids)),
                         1 => self.acts.push(Act::Trash(ids)),
                         _ => self.acts.push(Act::Modify { ids, add: if unread { vec![] } else { vec![UNREAD.into()] }, remove: if unread { vec![UNREAD.into()] } else { vec![] }, toast: None, drop: false, undo: false }),
@@ -470,7 +534,7 @@ impl App {
                 cx = x;
             }
             let user_labels: Vec<&Label> = t.labels().iter().filter_map(|id| labels.get(id)).filter(|l| !l.system && self.folder != Folder::Label(l.id.clone())).collect();
-            let inbox_chip = self.s.inbox_chip && matches!(self.folder, Folder::Search(_) | Folder::All | Folder::Label(_)) && t.has(INBOX) && !self.folder.is_inbox();
+            let inbox_chip = self.s.inbox_chip && (matches!(self.folder, Folder::All | Folder::Label(_)) || self.folder.searched().is_some()) && t.has(INBOX) && !self.folder.is_inbox();
             if inbox_chip && cx + 60.0 < end {
                 let g = crate::bidi::no_wrap(ui.painter(), "Inbox", font(12.0), pal.dim);
                 let cr = Rect::from_min_size(pos2(cx, line_y - 9.0), vec2(g.size().x + 10.0, 18.0));
@@ -507,15 +571,14 @@ impl App {
         }
         // the whole row opens the conversation (clicks on the buttons above were taken first)
         if resp.clicked() {
-            let ctrl = ui.input(|i| i.modifiers.ctrl);
-            if ctrl {
-                if !self.selected.remove(&t.id) {
-                    self.selected.insert(t.id.clone());
-                }
+            let m = ui.input(|i| i.modifiers);
+            if m.ctrl || m.shift {
+                self.pick(i, m.shift);
             } else if self.folder == Folder::Label(DRAFT.into()) || t.messages.iter().all(|m| m.labels.iter().any(|l| l == DRAFT)) {
                 self.acts.push(Act::EditDraft(t.id.clone()));
             } else {
                 self.cursor = Some(i);
+                self.anchor = Some(i);
                 self.acts.push(Act::Open(t.id.clone()));
             }
         }
@@ -525,14 +588,14 @@ impl App {
             ui.set_min_width(220.0);
             let ids = if self.selected.contains(&id) { self.targets() } else { vec![id.clone()] };
             let unread = tsum.unread();
-            if ui.button("Reply").clicked() || ui.button("Forward").clicked() {
-                self.acts.push(Act::Open(id.clone()));
+            for (name, kind) in [("Reply", Kind::Reply), ("Reply to all", Kind::ReplyAll), ("Forward", Kind::Forward)] {
+                if ui.button(name).clicked() {
+                    self.acts.push(Act::OpenReply(id.clone(), kind));
+                }
             }
             ui.separator();
-            if let Some(home) = self.folder.home_label().map(String::from) {
-                if ui.button("Archive").clicked() {
-                    self.acts.push(Act::Modify { ids: ids.clone(), add: vec![], remove: vec![home], toast: Some("Conversation archived.".into()), drop: true, undo: true });
-                }
+            if !self.folder.is_trash_or_spam() && self.any_has(&ids, INBOX) && ui.button("Archive").clicked() {
+                self.acts.push(Act::Archive(ids.clone()));
             }
             if ui.button("Delete").clicked() {
                 self.acts.push(Act::Trash(ids.clone()));

@@ -19,6 +19,8 @@ mod mail;
 mod mime;
 mod model;
 mod motion;
+mod rich;
+mod sounds;
 mod nav;
 mod notify;
 mod press;

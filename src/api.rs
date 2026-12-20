@@ -118,30 +118,41 @@ impl Api {
     fn request(&self, method: &str, url: &str, body: Option<&Value>) -> Result<Value, String> {
         trace(&format!("{method} {url}"));
         let mut tries = 0;
+        let sends = url.ends_with("messages/send");
         loop {
             tries += 1;
             self.spend(cost(method, url));
             let token = self.token()?;
             let auth = format!("Bearer {token}");
             let agent = auth::agent();
+            // mail with big files needs longer than the usual 30 s on a slow connection
+            let time = Some(match (method, body.map_or(0, big)) {
+                ("GET", _) if url.contains("/attachments/") => Duration::from_secs(600),
+                (_, n) => Duration::from_secs(30 + n as u64 / 50_000),
+            });
             let resp = match (method, body) {
-                ("GET", _) => agent.get(url).header("Authorization", &auth).call(),
+                ("GET", _) => agent.get(url).config().timeout_global(time).build().header("Authorization", &auth).call(),
                 ("DELETE", _) => agent.delete(url).header("Authorization", &auth).call(),
-                ("POST", Some(b)) => agent.post(url).header("Authorization", &auth).send_json(b),
+                ("POST", Some(b)) => agent.post(url).config().timeout_global(time).build().header("Authorization", &auth).send_json(b),
                 ("POST", None) => agent.post(url).header("Authorization", &auth).header("Content-Length", "0").send_empty(),
-                ("PUT", Some(b)) => agent.put(url).header("Authorization", &auth).send_json(b),
+                ("PUT", Some(b)) => agent.put(url).config().timeout_global(time).build().header("Authorization", &auth).send_json(b),
                 ("PATCH", Some(b)) => agent.patch(url).header("Authorization", &auth).send_json(b),
                 _ => return Err(format!("bad request {method}")),
             };
             let mut resp = match resp {
                 Ok(r) => r,
-                Err(e) if tries < 3 => {
+                // sending isn't repeated once the request may have arrived: it could go out twice
+                Err(e) if tries < 3 && (!sends || matches!(e, ureq::Error::HostNotFound | ureq::Error::ConnectionFailed)) => {
                     std::thread::sleep(Duration::from_millis(400 * tries));
                     let _ = e;
                     continue;
                 }
-                Err(e) => return Err(format!("Network error: {e}")),
+                Err(e) => {
+                    trace(&format!("  failed: {e}"));
+                    return Err(format!("Network error: {e}"));
+                }
             };
+            trace(&format!("  {} {}", resp.status().as_u16(), url.rsplit('/').next().unwrap_or("")));
             let status = resp.status().as_u16();
             let text = resp.body_mut().with_config().limit(64 * 1024 * 1024).read_to_string().unwrap_or_default();
             if status == 401 && tries < 2 {
@@ -153,7 +164,7 @@ impl Api {
                 std::thread::sleep(Duration::from_millis(1000 * (1u64 << (tries - 1).min(3))));
                 continue;
             }
-            if status >= 500 && tries < 4 {
+            if status >= 500 && tries < 4 && !sends {
                 std::thread::sleep(Duration::from_millis(600 * tries));
                 continue;
             }
@@ -427,7 +438,11 @@ impl Api {
         }
         let body = json!({ "message": msg });
         let v = match draft_id {
-            Some(id) => self.request("PUT", &format!("{BASE}drafts/{id}"), Some(&body))?,
+            // deleted somewhere else meanwhile: save it as a new one
+            Some(id) => match self.request("PUT", &format!("{BASE}drafts/{id}"), Some(&body)) {
+                Err(e) if e.starts_with("404") => self.post("drafts", &body)?,
+                r => r?,
+            },
             None => self.post("drafts", &body)?,
         };
         Ok(v.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string())
@@ -525,6 +540,11 @@ pub fn enable_url(client: &ClientCreds) -> String {
 }
 
 /// `GM_API_LOG=path` logs every request (to find what uses up the API quota).
+/// The size of the mail in a request.
+fn big(body: &Value) -> usize {
+    body.get("raw").or_else(|| body.pointer("/message/raw")).and_then(|r| r.as_str()).map_or(0, str::len)
+}
+
 fn trace(what: &str) {
     if let Some(p) = std::env::var_os("GM_API_LOG") {
         use std::io::Write;

@@ -148,7 +148,7 @@ fn account_picture(email: &str) -> Option<String> {
         return None;
     }
     let src = config::cache_dir().join("img").join(format!("{:016x}", crate::images::hash(&url)));
-    let dst = config::cache_dir().join(format!("avatar-{:016x}.png", crate::images::hash(email)));
+    let dst = config::cache_dir().join(format!("avatar-{:016x}.png", crate::images::hash(&url)));
     if !dst.exists() {
         std::fs::copy(&src, &dst).ok()?;
     }
@@ -162,8 +162,23 @@ fn show_toast(xml: &str) -> windows::core::Result<()> {
     ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(AUMID))?.Show(&toast)
 }
 
+/// A plain notification from the app itself; clicking it opens the app.
+pub fn tell(title: &str, text: &str) {
+    if cfg!(test) {
+        eprintln!("notification: {title}: {text}");
+        return;
+    }
+    let x = format!(
+        r#"<toast activationType="protocol" launch="{}"><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text></binding></visual><audio silent="true"/></toast>"#,
+        esc(&link("open", "", "", &Settings::load().link_key)),
+        esc(title),
+        esc(text)
+    );
+    let _ = show_toast(&x);
+}
+
 /// One new message.
-pub fn toast_note(n: &Note, sound: bool, key: &str) -> windows::core::Result<()> {
+pub fn toast_note(n: &Note, sound: &str, key: &str) -> windows::core::Result<()> {
     let mut x = format!(r#"<toast activationType="protocol" launch="{}">"#, esc(&link("open", &n.account, &n.thread, key)));
     x += r#"<visual><binding template="ToastGeneric">"#;
     x += &format!("<text>{}</text>", esc(&n.from));
@@ -179,17 +194,13 @@ pub fn toast_note(n: &Note, sound: bool, key: &str) -> windows::core::Result<()>
     x += &format!(r#"<action activationType="protocol" arguments="{}" content="Archive"/>"#, esc(&link("archive", &n.account, &n.thread, key)));
     x += &format!(r#"<action activationType="protocol" arguments="{}" content="Mark as read"/>"#, esc(&link("read", &n.account, &n.thread, key)));
     x += "</actions>";
-    if !sound {
-        x += r#"<audio silent="true"/>"#;
-    } else {
-        x += r#"<audio src="ms-winsoundevent:Notification.Mail"/>"#;
-    }
+    x += &crate::sounds::toast_audio(sound);
     x += "</toast>";
     show_toast(&x)
 }
 
 /// Several at once for one account: one summary instead of a pile.
-fn toast_summary(account: &str, notes: &[Note], sound: bool, key: &str) -> windows::core::Result<()> {
+fn toast_summary(account: &str, notes: &[Note], sound: &str, key: &str) -> windows::core::Result<()> {
     let mut x = format!(r#"<toast activationType="protocol" launch="{}">"#, esc(&link("open", account, "", key)));
     x += r#"<visual><binding template="ToastGeneric">"#;
     x += &format!("<text>{} new messages</text>", notes.len());
@@ -205,11 +216,7 @@ fn toast_summary(account: &str, notes: &[Note], sound: bool, key: &str) -> windo
         x += &format!(r#"<image placement="appLogoOverride" hint-crop="circle" src="{}"/>"#, esc(&p));
     }
     x += "</binding></visual>";
-    if !sound {
-        x += r#"<audio silent="true"/>"#;
-    } else {
-        x += r#"<audio src="ms-winsoundevent:Notification.Mail"/>"#;
-    }
+    x += &crate::sounds::toast_audio(sound);
     x += "</toast>";
     show_toast(&x)
 }
@@ -219,8 +226,12 @@ pub fn test_notification() {
     let s = Settings::load();
     let account = s.accounts.first().map(|a| a.email.clone()).unwrap_or_else(|| "you@gmail.com".into());
     let n = Note { account, thread: String::new(), msg: String::new(), from: "gmail-rs".into(), subject: "This is how new mail will look".into(), snippet: "Click a notification to open the message.".into() };
-    if let Err(e) = toast_note(&n, s.notify_sound, &s.link_key) {
+    let sound = s.sound_for(&n.account);
+    if let Err(e) = toast_note(&n, &sound, &s.link_key) {
         eprintln!("toast failed: {e}");
+    }
+    if crate::sounds::needs_play(&sound) {
+        crate::sounds::play(&sound);
     }
 }
 
@@ -456,7 +467,7 @@ fn tick(a: &mut Agent) {
         if !a.reauth_shown.contains(&e) {
             a.reauth_shown.push(e.clone());
             let n = Note { account: e.clone(), thread: String::new(), msg: String::new(), from: "gmail-rs".into(), subject: format!("Sign in again to get notifications for {e}"), snippet: "Open gmail-rs and choose Sign in.".into() };
-            let _ = toast_note(&n, false, &s.link_key);
+            let _ = toast_note(&n, crate::sounds::NONE, &s.link_key);
         }
     }
     // one batch per tick, so several at once don't replace each other
@@ -466,18 +477,25 @@ fn tick(a: &mut Agent) {
             return;
         }
         let account = notes[0].account.clone();
+        let sound = s.sound_for(&account);
         let ok = if notes.len() > 3 {
-            toast_summary(&account, &notes, s.notify_sound, &s.link_key).is_ok()
+            toast_summary(&account, &notes, &sound, &s.link_key).is_ok()
         } else {
             let mut ok = true;
-            for n in &notes {
-                ok &= toast_note(n, s.notify_sound, &s.link_key).is_ok();
+            for (i, n) in notes.iter().enumerate() {
+                // one sound per batch, not one per message
+                ok &= toast_note(n, if i == 0 { &sound } else { crate::sounds::NONE }, &s.link_key).is_ok();
             }
             ok
         };
+        let own = crate::sounds::needs_play(&sound);
         if !ok {
             let n = &notes[0];
-            unsafe { show_balloon(a.hwnd, a.icon, &n.from, &n.subject, s.notify_sound) };
+            let win = !own && sound != crate::sounds::NONE;
+            unsafe { show_balloon(a.hwnd, a.icon, &n.from, &n.subject, win) };
+        }
+        if own && !crate::sounds::quiet() {
+            crate::sounds::play(&sound);
         }
     }
 }

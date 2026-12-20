@@ -36,6 +36,12 @@ impl App {
         let has = |id: &str| labels.iter().any(|l| l.id == id);
         egui::ScrollArea::vertical().id_salt("nav").auto_shrink([false, false]).show(ui, |ui| {
             let inbox_on = self.folder.is_inbox();
+            if self.accts.len() > 1 {
+                let n = self.inbox_unread();
+                let on = self.folder.is_unified();
+                self.nav_item(ui, icon::PEOPLE, "All inboxes", Folder::Unified(String::new()), on, n, true);
+                ui.add_space(6.0);
+            }
             // All Mail is the start folder, so it comes first
             self.nav_item(ui, icon::MAIL, "All Mail", Folder::All, false, 0, false);
             self.nav_item(ui, icon::INBOX, "Inbox", Folder::Inbox, inbox_on, unread(INBOX), true);

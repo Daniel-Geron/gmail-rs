@@ -124,6 +124,10 @@ pub struct AccountInfo {
 #[serde(default)]
 pub struct Settings {
     pub theme: ThemePref,
+    /// Color theme (see `theme::THEMES`), used in both light and dark mode.
+    pub colors: String,
+    /// Makes everything bigger or smaller (1.0 = 100%). Ctrl+plus / Ctrl+minus / Ctrl+0 too.
+    pub zoom: f32,
     pub density: Density,
     pub accounts: Vec<AccountInfo>,
     pub active: String,
@@ -132,6 +136,9 @@ pub struct Settings {
     pub notifications: bool,
     pub notify: HashMap<String, NotifyMode>,
     pub notify_sound: bool,
+    /// The notification sound (see `sounds`), and per-account ones that replace it.
+    pub sound: String,
+    pub account_sound: HashMap<String, String>,
     /// Show pictures in mail without asking (Gmail's default).
     pub images: bool,
     /// Inbox tabs (Primary / Promotions / Social / Updates), per account.
@@ -169,12 +176,16 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             theme: ThemePref::System,
+            colors: "default".into(),
+            zoom: 1.0,
             density: Density::Default,
             accounts: vec![],
             active: String::new(),
             notifications: true,
             notify: HashMap::new(),
             notify_sound: true,
+            sound: crate::sounds::DEFAULT.into(),
+            account_sound: HashMap::new(),
             images: true,
             no_tabs: HashMap::new(),
             signature: HashMap::new(),
@@ -211,6 +222,18 @@ impl Settings {
     pub fn save(&self) {
         if let Ok(t) = serde_json::to_string_pretty(self) {
             write_atomic(&Self::path(), t);
+        }
+    }
+
+    /// The sound for new mail in this account ("none" when sounds are off).
+    pub fn sound_for(&self, email: &str) -> String {
+        if !self.notify_sound {
+            return crate::sounds::NONE.into();
+        }
+        match self.account_sound.get(email) {
+            Some(s) if !s.is_empty() => s.clone(),
+            _ if self.sound.is_empty() => crate::sounds::DEFAULT.into(),
+            _ => self.sound.clone(),
         }
     }
 

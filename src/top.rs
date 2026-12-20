@@ -6,7 +6,7 @@ use crate::bidi::Tip;
 use crate::mail::Folder;
 use crate::model::*;
 use crate::theme::{bold, font, hex, icon, icon_font};
-use crate::widgets::{avatar, icon_btn, pill, thousands};
+use crate::widgets::{avatar, hline, icon_btn, pill, thousands};
 use egui::{Align, Align2, Color32, CornerRadius, Frame, Id, Layout, Margin, RichText, Sense, Stroke, vec2};
 use std::collections::HashMap;
 
@@ -72,7 +72,9 @@ impl App {
                 let view = {
                     use std::hash::{Hash, Hasher};
                     let mut h = std::collections::hash_map::DefaultHasher::new();
-                    self.acct().map(|a| a.info.email.clone()).hash(&mut h);
+                    if !self.folder.is_unified() {
+                        self.acct().map(|a| a.info.email.clone()).hash(&mut h);
+                    }
                     format!("{:?}", self.folder).hash(&mut h);
                     (self.page == Page::Settings).hash(&mut h);
                     h.finish() as u32
@@ -179,8 +181,30 @@ impl App {
             let left_used = if self.s.sidebar_collapsed { 120.0 } else { 196.0 };
             ui.add_space((left_used - (ui.min_rect().width())).max(0.0) + 52.0);
             // search
+            // the right side: settings, the other accounts' avatars, "+N", the signed-in account
             let others = self.accts.len().saturating_sub(1);
-            let right_w = 140.0 + others.min(4) as f32 * 36.0;
+            // every account gets an avatar: the search box gives up room first, then the name
+            // next to the signed-in avatar, then the avatars get smaller; "+N" only as a last resort
+            let avail = ui.available_width();
+            let (fixed, search_min) = (76.0, 280.0);
+            let room = |chip: f32| avail - search_min - fixed - chip;
+            let mut wide = true;
+            let mut chip_w = 236.0;
+            let mut slot = 44.0f32;
+            if room(chip_w) < others as f32 * slot {
+                wide = false;
+                chip_w = 56.0;
+            }
+            if room(chip_w) < others as f32 * slot && others > 0 {
+                slot = (room(chip_w) / others as f32).floor().clamp(32.0, 44.0);
+            }
+            let mut shown = others;
+            if room(chip_w) < others as f32 * slot {
+                shown = ((room(chip_w) - 48.0) / slot).floor().max(1.0) as usize;
+                shown = shown.min(others);
+            }
+            let more = others - shown;
+            let right_w = fixed + chip_w + shown as f32 * slot + if more > 0 { 48.0 } else { 0.0 };
             let sw = (ui.available_width() - right_w).clamp(200.0, 720.0);
             let id = Id::new("search_box");
             let focused = ui.memory(|m| m.has_focus(id));
@@ -195,7 +219,7 @@ impl App {
                 self.acts.push(Act::Search(q));
             }
             let tw = child.available_width() - 48.0;
-            let te = crate::bidi::text_edit(&mut child, &mut self.search, font(16.0), false, "search", |t| t.id(id).frame(egui::Frame::NONE).hint_text("Search mail").desired_width(tw).margin(Margin::symmetric(4, 6)));
+            let te = crate::bidi::text_edit(&mut child, &mut self.search, font(16.0), false, "search", |t| t.id(id).frame(egui::Frame::NONE).hint_text(if self.folder.is_unified() { "Search mail in all accounts" } else { "Search mail" }).desired_width(tw).margin(Margin::symmetric(4, 6)));
             if self.focus_search {
                 self.focus_search = false;
                 te.request_focus();
@@ -204,50 +228,84 @@ impl App {
                 let q = self.search.clone();
                 self.acts.push(Act::Search(q));
             }
-            if !self.search.is_empty() && matches!(self.folder, Folder::Search(_)) {
+            if !self.search.is_empty() && self.folder.searched().is_some() {
                 if icon_btn(&mut child, icon::CLOSE, "Clear search", 12.0, pal.dim).clicked() {
                     self.search.clear();
-                    self.acts.push(Act::Go(crate::mail::HOME));
+                    self.acts.push(Act::Go(if self.folder.is_unified() { Folder::Unified(String::new()) } else { crate::mail::HOME }));
                 }
             } else if icon_btn(&mut child, icon::FILTER, "Show search options", 16.0, pal.dim).clicked() {
                 self.adv = if self.adv.is_some() { None } else { Some(Advanced { words: self.search.clone(), ..Default::default() }) };
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                // the shown account's avatar opens the switcher
-                let (r, resp) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::click());
-                if resp.hovered() {
-                    ui.painter().circle_filled(r.center(), 20.0, pal.hover);
-                }
+                // the signed-in account: avatar with a ring, name and address; opens the switcher
                 if let Some(a) = self.accts.get(self.cur) {
                     let info = a.info.clone();
-                    avatar(ui, &mut self.images, r.shrink(4.0), &info.name, &info.email, &info.picture);
-                    let resp = resp.tip(format!("Google Account\n{}\n{}", info.name, info.email));
+                    let (r, resp) = ui.allocate_exact_size(vec2(chip_w, 46.0), Sense::click());
+                    let open = self.account_menu;
+                    let bg = if resp.hovered() || open { pal.hover } else if wide { pal.search } else { Color32::TRANSPARENT };
+                    ui.painter().rect_filled(r, CornerRadius::same(23), bg);
+                    let ar = egui::Rect::from_center_size(egui::pos2(r.left() + 23.0, r.center().y), vec2(36.0, 36.0));
+                    ui.painter().circle_stroke(ar.center(), 20.5, Stroke::new(2.5, pal.accent));
+                    avatar(ui, &mut self.images, ar, &info.name, &info.email, &info.picture);
+                    if wide {
+                        let tx = ar.right() + 10.0;
+                        let tw = r.right() - 30.0 - tx;
+                        let name = if info.name.is_empty() { info.email.clone() } else { info.name.clone() };
+                        let g = crate::bidi::truncated(ui.painter(), &name, bold(13.0), pal.text, tw);
+                        ui.painter().galley(egui::pos2(tx, r.center().y - 1.0 - g.size().y), g, pal.text);
+                        let g = crate::bidi::truncated(ui.painter(), &info.email, font(12.0), pal.dim, tw);
+                        ui.painter().galley(egui::pos2(tx, r.center().y + 1.0), g, pal.dim);
+                        crate::bidi::text(ui.painter(), egui::pos2(r.right() - 16.0, r.center().y), Align2::CENTER_CENTER, if open { icon::UP } else { icon::DOWN }, icon_font(11.0), pal.dim);
+                    } else {
+                        // a small caret on the avatar so it reads as a menu
+                        let c = egui::pos2(ar.right() + 3.0, ar.bottom() - 1.0);
+                        ui.painter().circle_filled(c, 8.0, pal.panel);
+                        crate::bidi::text(ui.painter(), c, Align2::CENTER_CENTER, icon::DOWN, icon_font(8.0), pal.dim);
+                    }
+                    let resp = resp.tip(format!("Signed in as {}\n{}\nClick to see all {} accounts", info.name, info.email, self.accts.len()));
                     if resp.clicked() {
+                        self.account_menu = !self.account_menu;
+                        self.account_menu_frame = ui.ctx().cumulative_frame_nr();
+                    }
+                }
+                // accounts that don't fit: "+N" opens the full list
+                if more > 0 {
+                    let (r, resp) = ui.allocate_exact_size(vec2(42.0, 46.0), Sense::click());
+                    let c = r.center();
+                    ui.painter().circle_filled(c, 18.0, if resp.hovered() { pal.hover } else { pal.search });
+                    ui.painter().circle_stroke(c, 18.0, Stroke::new(1.0, pal.line));
+                    crate::bidi::text(ui.painter(), c, Align2::CENTER_CENTER, format!("+{more}"), bold(13.0), pal.text);
+                    let hidden: Vec<String> = self.accts.iter().enumerate().filter(|(i, _)| *i != self.cur).skip(shown).map(|(_, a)| a.info.email.clone()).collect();
+                    if resp.tip(format!("{more} more accounts:\n{}", hidden.join("\n"))).clicked() {
                         self.account_menu = !self.account_menu;
                         self.account_menu_frame = ui.ctx().cumulative_frame_nr();
                     }
                 }
                 // the other accounts, one click away, with their unread counts
                 let mut others: Vec<(usize, crate::config::AccountInfo, u32)> = self.accts.iter().enumerate().filter(|(i, _)| *i != self.cur).map(|(i, a)| (i, a.info.clone(), a.unread)).collect();
-                others.truncate(4);
+                others.truncate(shown);
                 for (i, info, unread) in others.into_iter().rev() {
-                    let (r, resp) = ui.allocate_exact_size(vec2(34.0, 40.0), Sense::click());
-                    let ar = egui::Rect::from_center_size(r.center(), vec2(28.0, 28.0));
+                    let (r, resp) = ui.allocate_exact_size(vec2(slot - 6.0, 46.0), Sense::click());
+                    let d = slot - 8.0;
+                    let ar = egui::Rect::from_center_size(r.center(), vec2(d, d));
                     if resp.hovered() {
-                        ui.painter().circle_filled(r.center(), 17.0, pal.hover);
+                        ui.painter().circle_filled(r.center(), d / 2.0 + 3.0, pal.hover);
                     }
                     avatar(ui, &mut self.images, ar, &info.name, &info.email, &info.picture);
                     if unread > 0 {
+                        // Gmail-style count in the corner, small enough to leave the face visible
                         let txt = if unread > 99 { "99+".to_string() } else { unread.to_string() };
-                        let g = crate::bidi::no_wrap(ui.painter(), txt, bold(10.0), Color32::WHITE);
-                        let bw = (g.size().x + 8.0).max(16.0);
-                        let br = egui::Rect::from_min_size(egui::pos2(ar.right() - bw / 2.0, ar.top() - 4.0), vec2(bw, 16.0));
-                        ui.painter().rect_filled(br, CornerRadius::same(8), pal.red);
+                        let g = crate::bidi::no_wrap(ui.painter(), txt, bold(9.0), Color32::WHITE);
+                        let bw = (g.size().x + 6.0).max(14.0);
+                        let br = egui::Rect::from_min_size(egui::pos2(ar.right() - bw + 6.0, ar.top() - 5.0), vec2(bw, 14.0));
+                        ui.painter().rect_filled(br.expand(1.5), CornerRadius::same(9), pal.bg);
+                        ui.painter().rect_filled(br, CornerRadius::same(7), pal.red);
                         ui.painter().galley(br.center() - g.size() / 2.0, g, Color32::WHITE);
                     }
                     let n = i + 1;
-                    if resp.tip(format!("Switch to {}\n{} unread · Ctrl+{n}", info.email, unread)).clicked() {
+                    let key = if n <= 9 { format!(" · Ctrl+{n}") } else { String::new() };
+                    if resp.tip(format!("Switch to {}\n{}\n{} unread{key}", info.name, info.email, thousands(unread))).clicked() {
                         self.acts.push(Act::Switch(i));
                     }
                 }
@@ -267,18 +325,20 @@ impl App {
         let pal = self.pal;
         let screen = ctx.content_rect();
         let w = 400.0;
-        let pos = egui::pos2(screen.right() - w - 12.0, 64.0);
+        let pos = egui::pos2(screen.right() - w - 12.0, 72.0);
         let mut close = false;
         let resp = egui::Area::new(Id::new("acctmenu")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
-            Frame::new().fill(if pal.dark { hex(0x282a2c) } else { hex(0xe9eef6) }).corner_radius(28.0).shadow(egui::epaint::Shadow { offset: [0, 4], blur: 20, spread: 0, color: Color32::from_black_alpha(90) }).inner_margin(Margin::same(12)).show(ui, |ui| {
+            Frame::new().fill(pal.search).corner_radius(28.0).shadow(egui::epaint::Shadow { offset: [0, 4], blur: 20, spread: 0, color: Color32::from_black_alpha(90) }).inner_margin(Margin::same(12)).show(ui, |ui| {
                 ui.set_width(w - 24.0);
                 let Some(cur) = self.accts.get(self.cur) else { return };
                 let info = cur.info.clone();
                 ui.vertical_centered(|ui| {
                     ui.add_space(4.0);
+                    ui.label(RichText::new("Signed in as").color(pal.dim).size(12.0));
                     ui.label(crate::bidi::wt(ui, RichText::new(&info.email).color(pal.text).size(14.0)));
-                    ui.add_space(12.0);
-                    let (r, _) = ui.allocate_exact_size(vec2(80.0, 80.0), Sense::hover());
+                    ui.add_space(10.0);
+                    let (r, _) = ui.allocate_exact_size(vec2(72.0, 72.0), Sense::hover());
+                    ui.painter().circle_stroke(r.center(), 39.0, Stroke::new(3.0, pal.accent));
                     avatar(ui, &mut self.images, r, &info.name, &info.email, &info.picture);
                     ui.add_space(8.0);
                     let first = info.name.split_whitespace().next().unwrap_or("").to_string();
@@ -287,7 +347,19 @@ impl App {
                 });
                 Frame::new().fill(pal.panel).corner_radius(20.0).inner_margin(Margin::symmetric(0, 6)).show(ui, |ui| {
                     ui.set_width(w - 24.0);
-                    let rows: Vec<(usize, crate::config::AccountInfo, u32, bool)> = self.accts.iter().enumerate().filter(|(i, _)| *i != self.cur).map(|(i, a)| (i, a.info.clone(), a.unread, a.api.is_none() || a.error.as_deref() == Some(crate::auth::REAUTH))).collect();
+                    let demo = self.demo;
+                    let rows: Vec<(usize, crate::config::AccountInfo, u32, bool)> = self.accts.iter().enumerate().filter(|(i, _)| *i != self.cur).map(|(i, a)| (i, a.info.clone(), a.unread, !demo && (a.api.is_none() || a.error.as_deref() == Some(crate::auth::REAUTH)))).collect();
+                    if !rows.is_empty() {
+                        ui.horizontal(|ui| {
+                            ui.add_space(20.0);
+                            ui.label(RichText::new(format!("Your other accounts ({})", rows.len())).size(12.0).strong().color(pal.dim));
+                        });
+                    }
+                    // all of them, scrolling when the window is too short to fit them
+                    let max_h = (screen.bottom() - pos.y - 400.0).max(160.0);
+                    let overflow = rows.len() as f32 * 52.0 > max_h;
+                    egui::ScrollArea::vertical().id_salt("acct_rows").scroll_bar_visibility(if overflow { egui::scroll_area::ScrollBarVisibility::AlwaysVisible } else { egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded }).max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
                     for (i, info, unread, needs) in rows {
                         let (r, resp) = ui.allocate_exact_size(vec2(w - 24.0, 52.0), Sense::click());
                         if resp.hovered() {
@@ -298,12 +370,18 @@ impl App {
                         crate::bidi::text(ui.painter(), egui::pos2(r.left() + 64.0, r.center().y - 8.0), Align2::LEFT_CENTER, &info.name, bold(14.0), pal.text);
                         crate::bidi::text(ui.painter(), egui::pos2(r.left() + 64.0, r.center().y + 9.0), Align2::LEFT_CENTER, &info.email, font(12.0), pal.dim);
                         let right = if needs { "Signed out".to_string() } else if unread > 0 { thousands(unread) } else { String::new() };
-                        crate::bidi::text(ui.painter(), egui::pos2(r.right() - 20.0, r.center().y), Align2::RIGHT_CENTER, right, font(12.0), pal.dim);
+                        crate::bidi::text(ui.painter(), egui::pos2(r.right() - 20.0, r.center().y - 6.0), Align2::RIGHT_CENTER, right, bold(12.0), if needs { pal.red } else { pal.dim });
+                        let n = i + 1;
+                        if n <= 9 {
+                            crate::bidi::text(ui.painter(), egui::pos2(r.right() - 20.0, r.center().y + 12.0), Align2::RIGHT_CENTER, format!("Ctrl+{n}"), font(10.0), pal.faint);
+                        }
                         if resp.clicked() {
                             self.acts.push(Act::Switch(i));
                             close = true;
                         }
                     }
+                    });
+                    hline(ui, pal.line);
                     let (r, resp) = ui.allocate_exact_size(vec2(w - 24.0, 48.0), Sense::click());
                     if resp.hovered() {
                         ui.painter().rect_filled(r, 0.0, pal.hover);
@@ -323,7 +401,7 @@ impl App {
                     crate::bidi::text(ui.painter(), egui::pos2(r.left() + 64.0, r.center().y), Align2::LEFT_CENTER, format!("Sign out of {}", info.email), font(14.0), pal.text);
                     if resp.clicked() {
                         let c = self.cur;
-                        self.popup = Some(Popup::Confirm { text: format!("Sign out of {}? Its notifications stop too.", info.email), act: Act::SignOut(c) });
+                        self.popup = Some(Popup::Confirm { text: format!("Sign out of {}? Its notifications stop too.", info.email), ok: "Sign out".into(), act: Act::SignOut(c) });
                         close = true;
                     }
                 });
@@ -430,7 +508,11 @@ impl App {
                         }
                         if let Some((acct, thread)) = &view {
                             if !thread.is_empty() && ui.add(egui::Button::new(RichText::new("View message").font(bold(14.0)).color(act)).frame(false)).clicked() {
-                                if self.me() == *acct {
+                                // "me" may be another account by now
+                                if let Some(i) = self.accts.iter().position(|a| a.info.email == *acct) {
+                                    if i != self.cur {
+                                        self.acts.push(Act::Switch(i));
+                                    }
                                     self.acts.push(Act::Open(thread.clone()));
                                 }
                                 self.toasts.retain(|x| x.id != id);
@@ -452,14 +534,40 @@ impl App {
         let Some(mut p) = self.popup.take() else { return };
         let mut keep = true;
         let resp = egui::Modal::new(Id::new("popup")).frame(Frame::popup(&ctx.global_style()).fill(pal.panel).corner_radius(16.0).inner_margin(Margin::same(20))).show(ctx, |ui| match &mut p {
-            Popup::Confirm { text, act } => {
+            Popup::Confirm { text, ok, act } => {
                 ui.set_width(380.0);
                 ui.label(crate::bidi::wt(ui, RichText::new(text.as_str()).color(pal.text)));
                 ui.add_space(16.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if pill(ui, "OK", None, pal.accent, pal.accent_text).clicked() {
+                        if pill(ui, ok, None, pal.accent, pal.accent_text).clicked() {
                             self.acts.push(act.clone());
+                            keep = false;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            keep = false;
+                        }
+                    });
+                });
+            }
+            Popup::Link { compose, sel, text, url, first } => {
+                ui.set_width(420.0);
+                ui.label(RichText::new("Link").font(font(20.0)).color(pal.text));
+                ui.add_space(10.0);
+                ui.label(RichText::new("Text to show").size(12.0).color(pal.dim));
+                let a = crate::bidi::text_edit(ui, text, font(14.0), false, "link_text", |t| t.desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6)));
+                ui.add_space(6.0);
+                ui.label(RichText::new("Web address or email address").size(12.0).color(pal.dim));
+                let b = crate::bidi::text_edit(ui, url, font(14.0), false, "link_url", |t| t.desired_width(f32::INFINITY).hint_text("example.com").margin(Margin::symmetric(8, 6)));
+                if std::mem::take(first) {
+                    if text.is_empty() { a.request_focus() } else { b.request_focus() }
+                }
+                ui.add_space(16.0);
+                let enter = (a.lost_focus() || b.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if (pill(ui, "Apply", None, pal.accent, pal.accent_text).clicked() || enter) && !url.trim().is_empty() {
+                            self.set_link(*compose, *sel, text, url);
                             keep = false;
                         }
                         if ui.button("Cancel").clicked() {
@@ -496,8 +604,15 @@ impl App {
                 let r = ui.add(egui::TextEdit::singleline(filter).desired_width(f32::INFINITY).hint_text("Search"));
                 r.request_focus();
                 ui.add_space(6.0);
-                let Some(a) = self.accts.get(self.cur) else { return };
-                let mut labels: Vec<(String, String)> = a.labels.iter().filter(|l| !l.system).map(|l| (l.id.clone(), l.name.clone())).collect();
+                // every account has its own labels
+                let owners = self.by_owner(ids);
+                let mixed = owners.len() > 1;
+                if mixed {
+                    ui.label(crate::bidi::wt(ui, RichText::new("These are from different accounts, which have their own labels. Choose conversations from one account to use its labels.").size(12.0).color(pal.dim)));
+                    ui.add_space(6.0);
+                }
+                let Some(a) = self.accts.get(owners.first().map_or(self.cur, |o| o.0)) else { return };
+                let mut labels: Vec<(String, String)> = a.labels.iter().filter(|l| !l.system && !mixed).map(|l| (l.id.clone(), l.name.clone())).collect();
                 labels.sort_by_key(|l| l.1.to_lowercase());
                 if *mv {
                     labels.insert(0, (SPAM.into(), "Spam".into()));
@@ -541,7 +656,7 @@ impl App {
                     }
                 });
                 ui.separator();
-                if ui.add(egui::Button::new(RichText::new("Create new").color(pal.text)).frame(false)).clicked() {
+                if !mixed && ui.add(egui::Button::new(RichText::new("Create new").color(pal.text)).frame(false)).clicked() {
                     let ids = ids.clone();
                     let name = filter.clone();
                     keep = false;
@@ -562,22 +677,30 @@ impl App {
                     let rows = [
                         ("c", "Compose"),
                         ("/", "Search"),
-                        ("j / k", "Older / newer"),
+                        ("↓ ↑ or j / k", "Older / newer"),
                         ("o or Enter", "Open"),
                         ("u", "Back to list"),
                         ("e", "Archive"),
+                        ("y", "Remove from this label"),
                         ("#", "Delete"),
                         ("!", "Report spam"),
                         ("s", "Star"),
                         ("x", "Select"),
+                        ("Shift+click", "Select a range"),
                         ("Shift+i / u", "Mark read / unread"),
                         ("r / a / f", "Reply / all / forward"),
                         ("l / v", "Label / move"),
                         ("+ / -", "Important / not"),
                         ("z", "Undo"),
                         ("g then i/s/t/d/a", "Go to folder"),
+                        ("g then u", "All inboxes"),
                         ("Ctrl+1…9", "Switch account"),
                         ("Ctrl+Enter", "Send"),
+                        ("Ctrl+B / I / U", "Bold / italic / underline"),
+                        ("Ctrl+K", "Link"),
+                        ("Ctrl+Shift+8 / 7", "Bullets / numbers"),
+                        ("Ctrl+Shift+X", "Strikethrough"),
+                        ("Ctrl+\\", "Remove formatting"),
                     ];
                     for (i, (k, d)) in rows.iter().enumerate() {
                         ui.label(crate::bidi::wt(ui, RichText::new(*k).font(bold(13.0)).color(pal.text)));
@@ -593,6 +716,8 @@ impl App {
                 }
             }
         });
+        // above the message windows, which are on the same level
+        ctx.move_to_top(egui::LayerId::new(egui::Order::Foreground, Id::new("popup")));
         if resp.should_close() {
             keep = false;
         }

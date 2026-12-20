@@ -1,4 +1,4 @@
-﻿//! A tiny CPU rasterizer for egui meshes.
+//! A tiny CPU rasterizer for egui meshes.
 //!
 //! egui already anti-aliases by "feathering" (thin translucent triangles along edges), so a
 //! plain point-sampled triangle filler with premultiplied-alpha blending gives the same result
@@ -51,10 +51,13 @@ impl Textures {
     }
 }
 
+/// Where to draw: `buf` holds rows `y0 .. y0 + h` of a `w`-pixel-wide frame, so a frame can
+/// be split into horizontal strips that are drawn on several threads at once.
 pub struct Target<'a> {
     pub buf: &'a mut [u32],
     pub w: usize,
     pub h: usize,
+    pub y0: usize,
 }
 
 #[inline(always)]
@@ -95,6 +98,33 @@ fn modulate(t: [u8; 4], c: [u8; 4]) -> [u8; 4] {
     [mul(t[0], c[0]), mul(t[1], c[1]), mul(t[2], c[2]), mul(t[3], c[3])]
 }
 
+/// Clears and draws a whole frame, split into strips drawn on all CPU cores at once (each
+/// strip gets every primitive in order, clipped to its rows, so the result is the same as
+/// drawing it on one thread, just several times faster on big or high-DPI windows).
+pub fn paint_frame(buf: &mut [u32], w: usize, h: usize, clear_rgb: u32, textures: &Textures, prims: &[ClippedPrimitive], ppp: f32) {
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let n = *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 12));
+    // small frames aren't worth the threads
+    let n = if w * h < 200_000 { 1 } else { n };
+    let band = h.div_ceil(n).max(1);
+    if n == 1 {
+        let mut t = Target { buf, w, h, y0: 0 };
+        clear(&mut t, clear_rgb);
+        paint(&mut t, textures, prims, ppp);
+        return;
+    }
+    std::thread::scope(|s| {
+        for (i, chunk) in buf[..w * h].chunks_mut(band * w).enumerate() {
+            s.spawn(move || {
+                let rows = chunk.len() / w;
+                let mut t = Target { buf: chunk, w, h: rows, y0: i * band };
+                clear(&mut t, clear_rgb);
+                paint(&mut t, textures, prims, ppp);
+            });
+        }
+    });
+}
+
 pub fn clear(target: &mut Target, rgb: u32) {
     target.buf.fill(rgb);
 }
@@ -105,9 +135,9 @@ pub fn paint(target: &mut Target, textures: &Textures, prims: &[ClippedPrimitive
         let Some(tex) = textures.map.get(&mesh.texture_id) else { continue };
         let clip = [
             ((p.clip_rect.min.x * ppp).round().max(0.0) as usize).min(target.w),
-            ((p.clip_rect.min.y * ppp).round().max(0.0) as usize).min(target.h),
+            ((p.clip_rect.min.y * ppp).round().max(0.0) as usize).clamp(target.y0, target.y0 + target.h),
             ((p.clip_rect.max.x * ppp).round().max(0.0) as usize).min(target.w),
-            ((p.clip_rect.max.y * ppp).round().max(0.0) as usize).min(target.h),
+            ((p.clip_rect.max.y * ppp).round().max(0.0) as usize).clamp(target.y0, target.y0 + target.h),
         ];
         if clip[0] >= clip[2] || clip[1] >= clip[3] {
             continue;
@@ -143,8 +173,68 @@ fn owns_edge(a: &V, b: &V) -> bool {
     a.y > b.y || (a.y == b.y && a.x < b.x)
 }
 
+/// Text: an upright rectangle showing its part of the texture at exactly one texel per pixel.
+/// Copied straight across, texel by texel. Filling it as two triangles instead could pick the
+/// texel next door where a letter lands between two pixels, which lost or doubled thin strokes
+/// ("Fami y"). Returns false if `q` is something else.
+fn draw_glyph(t: &mut Target, tex: &Texture, mesh: &Mesh, q: &[u32], ppp: f32, clip: [usize; 4]) -> bool {
+    let i = q[0];
+    if q != [i, i + 1, i + 2, i + 2, i + 1, i + 3] {
+        return false;
+    }
+    let Some([a, b, c, d]) = mesh.vertices.get(i as usize..i as usize + 4) else { return false };
+    if a.color != b.color || a.color != c.color || a.color != d.color {
+        return false;
+    }
+    if a.pos.y != b.pos.y || c.pos.y != d.pos.y || a.pos.x != c.pos.x || b.pos.x != d.pos.x || a.uv.y != b.uv.y || c.uv.y != d.uv.y || a.uv.x != c.uv.x || b.uv.x != d.uv.x {
+        return false;
+    }
+    let (w, h) = ((d.pos.x - a.pos.x) * ppp, (d.pos.y - a.pos.y) * ppp);
+    let (tw, th) = ((d.uv.x - a.uv.x) * tex.w as f32, (d.uv.y - a.uv.y) * tex.h as f32);
+    if tw < 0.5 || th < 0.5 || (w - tw).abs() > 0.05 || (h - th).abs() > 0.05 {
+        return false;
+    }
+    // halves always go the same way, whatever the rounding error
+    let snap = |v: f32| (v + 0.502).floor() as i64;
+    let (x0, y0) = (snap(a.pos.x * ppp), snap(a.pos.y * ppp));
+    let (u0, v0) = (snap(a.uv.x * tex.w as f32), snap(a.uv.y * tex.h as f32));
+    let (w, h) = (tw.round() as i64, th.round() as i64);
+    let color = a.color.to_array();
+    let (cx0, cx1) = (x0.max(clip[0] as i64), (x0 + w).min(clip[2] as i64));
+    for y in y0.max(clip[1] as i64)..(y0 + h).min(clip[3] as i64) {
+        let v = v0 + y - y0;
+        if v < 0 || v >= tex.h as i64 {
+            continue;
+        }
+        let row = (y as usize - t.y0) * t.w;
+        for x in cx0..cx1 {
+            let u = u0 + x - x0;
+            if u < 0 || u >= tex.w as i64 {
+                continue;
+            }
+            let s = tex.px[v as usize * tex.w + u as usize];
+            if s != [0; 4] {
+                let p = &mut t.buf[row + x as usize];
+                *p = blend(*p, modulate(s, color));
+            }
+        }
+    }
+    true
+}
+
 fn draw_mesh(t: &mut Target, tex: &Texture, mesh: &Mesh, ppp: f32, clip: [usize; 4]) {
-    for tri in mesh.indices.chunks_exact(3) {
+    let mut skip = 0;
+    for (k, tri) in mesh.indices.chunks_exact(3).enumerate() {
+        if skip > 0 {
+            skip -= 1;
+            continue;
+        }
+        if let Some(q) = mesh.indices.get(k * 3..k * 3 + 6) {
+            if draw_glyph(t, tex, mesh, q, ppp, clip) {
+                skip = 1;
+                continue;
+            }
+        }
         let (Some(a), Some(b), Some(c)) = (
             mesh.vertices.get(tri[0] as usize),
             mesh.vertices.get(tri[1] as usize),
@@ -216,7 +306,7 @@ fn draw_mesh(t: &mut Target, tex: &Texture, mesh: &Mesh, ppp: f32, clip: [usize;
             }
             let x0 = (lo.floor().max(minx as f32)) as usize;
             let x1 = (hi.ceil() as usize).min(maxx);
-            let row = y * t.w;
+            let row = (y - t.y0) * t.w;
             let weights = |x: usize| {
                 let px = x as f32 + 0.5;
                 (
@@ -284,7 +374,7 @@ mod tests {
         let mut t = Tessellator::new(1.0, TessellationOptions::default(), [1, 1], vec![]);
         let prims = t.tessellate_shapes(vec![ClippedShape { clip_rect: clip, shape, transform_after_tessellation: Default::default() }]);
         let mut buf = vec![0u32; 400];
-        let mut target = Target { buf: &mut buf, w: 20, h: 20 };
+        let mut target = Target { buf: &mut buf, w: 20, h: 20, y0: 0 };
         paint(&mut target, &tex, &prims, 1.0);
         buf
     }
