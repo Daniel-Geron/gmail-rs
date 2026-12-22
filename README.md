@@ -35,7 +35,7 @@ You can also set `GMAIL_CLIENT_ID` and `GMAIL_CLIENT_SECRET` as environment vari
 
 ## Notifications
 
-Turning notifications on (Settings → Notifications, on by default) starts `gmail-rs.exe --background`, a tray helper that checks every account every 30 seconds and starts with Windows. Per account you can choose all new mail, Primary only (default), important only, or none.
+Turning notifications on (Settings → Notifications, on by default) starts `gmail-rs.exe --background`, a tray helper that checks every account every 5 seconds (every 30 while you are away from the PC) and starts with Windows. Per account you can choose all new mail, Primary only (default), important only, or none.
 
 Sounds: Windows' own notification sounds, 22 small sounds built into gmail-rs (chime, marimba, bubble, coin…), the .wav files that come with Windows, or any .wav of your own. Pick a default and give any account its own sound, so you can tell which inbox got mail without looking.
 

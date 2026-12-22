@@ -40,45 +40,62 @@ pub struct Doc {
 
 #[derive(Debug, Clone)]
 pub struct Rule {
-    pub sel: Sel,
-    pub decls: Vec<(String, String)>,
+    /// `td.a > p.b` = the parts left to right; the last one is the element itself
+    pub sel: Vec<Sel>,
+    pub spec: u32,
+    pub decls: Vec<Decl>,
 }
 
 #[derive(Debug, Clone)]
+pub struct Decl {
+    pub name: String,
+    pub value: String,
+    pub important: bool,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct Sel {
     pub tag: Option<String>,
-    pub class: Option<String>,
+    pub classes: Vec<String>,
     pub id: Option<String>,
+    /// `[name]` or `[name=value]`
+    pub attrs: Vec<(String, Option<String>)>,
+    /// must be the parent of the next part (`>`), not just somewhere above it
+    pub child: bool,
 }
 
 impl Sel {
     pub fn matches(&self, el: &El) -> bool {
-        if let Some(t) = &self.tag {
-            if *t != el.tag {
-                return false;
+        self.tag.as_ref().is_none_or(|t| *t == el.tag || t == "body" && el.attr("data-body").is_some())
+            && self.classes.iter().all(|c| el.has_class(c))
+            && self.id.as_ref().is_none_or(|i| el.attr("id") == Some(i.as_str()))
+            && self.attrs.iter().all(|(k, v)| el.attr(k).is_some_and(|x| v.as_ref().is_none_or(|v| v == x)))
+    }
+}
+
+impl Rule {
+    /// `above`: the elements `el` is in, outermost first.
+    pub fn matches(&self, el: &El, above: &[&El]) -> bool {
+        fn up(sel: &[Sel], above: &[&El]) -> bool {
+            let Some((s, rest)) = sel.split_last() else { return true };
+            if s.child {
+                return above.split_last().is_some_and(|(p, more)| s.matches(p) && up(rest, more));
             }
+            (0..above.len()).rev().any(|i| s.matches(above[i]) && up(rest, &above[..i]))
         }
-        if let Some(c) = &self.class {
-            if !el.has_class(c) {
-                return false;
-            }
-        }
-        if let Some(i) = &self.id {
-            if el.attr("id") != Some(i.as_str()) {
-                return false;
-            }
-        }
-        true
+        let Some((last, rest)) = self.sel.split_last() else { return false };
+        last.matches(el) && up(rest, above)
     }
 }
 
 pub fn parse(src: &str) -> Doc {
-    let mut p = Parser { s: src, i: 0, stack: vec![El { tag: "root".into(), ..Default::default() }], css: String::new(), in_head: false };
+    let mut p = Parser { s: src, i: 0, stack: vec![El { tag: "root".into(), ..Default::default() }], css: String::new(), in_head: false, html_attrs: vec![] };
     p.run();
     while p.stack.len() > 1 {
         p.pop();
     }
-    let root = p.stack.pop().unwrap();
+    let mut root = p.stack.pop().unwrap();
+    root.attrs = p.html_attrs;
     Doc { root, css: parse_css(&p.css) }
 }
 
@@ -88,6 +105,7 @@ struct Parser<'a> {
     stack: Vec<El>,
     css: String,
     in_head: bool,
+    html_attrs: Vec<(String, String)>,
 }
 
 impl Parser<'_> {
@@ -166,7 +184,8 @@ impl Parser<'_> {
                 match quote {
                     Some(q) if c == q => quote = None,
                     Some(_) => {}
-                    None if c == b'"' || c == b'\'' => quote = Some(c),
+                    // a quote counts only where a value starts; stray ones are part of a name
+                    None if (c == b'"' || c == b'\'') && rb[..j].trim_ascii_end().ends_with(b"=") => quote = Some(c),
                     None if c == b'>' => break,
                     None => {}
                 }
@@ -217,6 +236,11 @@ impl Parser<'_> {
                 let el = El { tag: "div".into(), attrs, kids: vec![] };
                 self.stack.push(el);
                 self.stack.last_mut().unwrap().attrs.push(("data-body".into(), "1".into()));
+                return;
+            }
+            "html" => {
+                // the page's direction applies to everything in it
+                self.html_attrs.extend(attrs.into_iter().filter(|(k, _)| k == "dir"));
                 return;
             }
             "meta" | "link" | "base" => return,
@@ -525,16 +549,49 @@ fn strip_comments(s: &str) -> String {
     out.replace("<!--", "").replace("-->", "")
 }
 
-/// Rules with simple selectors (`.x`, `p`, `td.x`, `#y`) from the mail's `<style>` blocks.
-/// @media blocks (mostly phone layouts) and complex selectors are skipped.
+/// How wide a screen `@media` rules are answered for: a desktop window, like Gmail's.
+const SCREEN: f32 = 1000.0;
+
+/// Does an `@media` query hold on a desktop screen?
+fn media(q: &str) -> bool {
+    q.to_ascii_lowercase().split(',').any(|q| {
+        let q = q.trim();
+        if q.contains("print") || q.contains("speech") || q.starts_with("not ") {
+            return false;
+        }
+        q.split("and").all(|part| {
+            let part = part.trim().trim_start_matches("only").trim();
+            if matches!(part, "screen" | "all" | "") {
+                return true;
+            }
+            let Some((k, v)) = part.trim_matches(['(', ')']).split_once(':') else { return false };
+            let px = |v: &str| {
+                let v = v.trim();
+                let n: f32 = v.trim_end_matches(|c: char| c.is_ascii_alphabetic()).trim().parse().unwrap_or(0.0);
+                if v.ends_with("em") { n * 16.0 } else { n }
+            };
+            match k.trim() {
+                "max-width" => SCREEN <= px(v),
+                "min-width" => SCREEN >= px(v),
+                _ => false, // dark mode, phones, one client's hacks…
+            }
+        })
+    })
+}
+
+/// Rules from the mail's `<style>` blocks.
 pub fn parse_css(src: &str) -> Vec<Rule> {
-    let s = strip_comments(src);
     let mut rules = vec![];
+    css_rules(&strip_comments(src), &mut rules);
+    rules
+}
+
+fn css_rules(s: &str, rules: &mut Vec<Rule>) {
     let b = s.as_bytes();
     let mut i = 0;
     while i < b.len() {
         let Some(open) = s[i..].find('{').map(|p| i + p) else { break };
-        let head = s[i..open].trim();
+        let mut head = s[i..open].trim();
         // find the matching brace
         let mut depth = 0;
         let mut j = open;
@@ -553,7 +610,14 @@ pub fn parse_css(src: &str) -> Vec<Rule> {
         }
         let body = &s[open + 1..j.min(s.len())];
         i = j + 1;
-        if head.starts_with('@') {
+        // "@import url(x); td" and stray closing braces
+        if let Some(p) = head.rfind([';', '}']) {
+            head = head[p + 1..].trim();
+        }
+        if let Some(at) = head.strip_prefix('@') {
+            if at.get(..5).is_some_and(|m| m.eq_ignore_ascii_case("media")) && media(&at[5..]) {
+                css_rules(body, rules);
+            }
             continue;
         }
         let decls = parse_decls(body);
@@ -561,53 +625,88 @@ pub fn parse_css(src: &str) -> Vec<Rule> {
             continue;
         }
         for sel in head.split(',') {
-            let sel = sel.trim();
-            if sel.is_empty() || sel.contains([' ', '>', '+', '~', ':', '[', '*']) {
-                continue;
-            }
             if let Some(sel) = parse_sel(sel) {
-                rules.push(Rule { sel, decls: decls.clone() });
+                let spec = sel.iter().map(|s| s.id.is_some() as u32 * 10_000 + (s.classes.len() + s.attrs.len()) as u32 * 100 + s.tag.is_some() as u32).sum();
+                rules.push(Rule { sel, spec, decls: decls.clone() });
             }
         }
     }
-    rules
 }
 
-fn parse_sel(s: &str) -> Option<Sel> {
-    let mut sel = Sel { tag: None, class: None, id: None };
-    let mut cur = String::new();
-    let mut kind = 't';
-    let flush = |kind: char, cur: &mut String, sel: &mut Sel| {
-        if cur.is_empty() {
-            return;
+fn parse_sel(s: &str) -> Option<Vec<Sel>> {
+    let s = s.replace('>', " > ");
+    let mut out: Vec<Sel> = vec![];
+    for part in s.split_whitespace() {
+        if part == ">" {
+            out.last_mut()?.child = true;
+            continue;
         }
-        let v = std::mem::take(cur);
+        out.push(compound(part)?);
+    }
+    (!out.is_empty() && !out.last()?.child).then_some(out)
+}
+
+/// One part without spaces: `td.a#b[c=d]`. None for anything we can't answer (`:hover`, `+`…).
+fn compound(s: &str) -> Option<Sel> {
+    let mut sel = Sel::default();
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let kind = b[i];
+        if kind == b'[' {
+            let end = i + s[i..].find(']')?;
+            let inner = &s[i + 1..end];
+            match inner.split_once('=') {
+                Some((k, _)) if k.ends_with(['~', '|', '^', '$', '*']) => return None,
+                Some((k, v)) => sel.attrs.push((k.trim().to_ascii_lowercase(), Some(v.trim().trim_matches(['"', '\'']).to_string()))),
+                None => sel.attrs.push((inner.trim().to_ascii_lowercase(), None)),
+            }
+            i = end + 1;
+            continue;
+        }
+        let start = if matches!(kind, b'.' | b'#' | b'*') { i + 1 } else { i };
+        let end = s[start..].find(['.', '#', '[', ':', '+', '~', '*']).map_or(s.len(), |e| start + e);
+        let name = &s[start..end];
         match kind {
-            't' => sel.tag = Some(v.to_ascii_lowercase()),
-            '.' => sel.class = Some(v),
-            _ => sel.id = Some(v),
+            b'*' if name.is_empty() => {}
+            b'.' if !name.is_empty() => sel.classes.push(name.to_string()),
+            b'#' if !name.is_empty() => sel.id = Some(name.to_string()),
+            b':' | b'+' | b'~' | b'.' | b'#' | b'*' => return None,
+            _ => sel.tag = Some(name.to_ascii_lowercase()),
         }
-    };
-    for c in s.chars() {
-        if c == '.' || c == '#' {
-            flush(kind, &mut cur, &mut sel);
-            kind = c;
-        } else {
-            cur.push(c);
+        i = end;
+    }
+    Some(sel)
+}
+
+pub fn parse_decls(s: &str) -> Vec<Decl> {
+    let mut parts = vec![];
+    let (mut start, mut depth, mut quote) = (0, 0i32, None);
+    for (i, c) in s.char_indices() {
+        match (c, quote) {
+            (c, Some(q)) if c == q => quote = None,
+            (_, Some(_)) => {}
+            ('"' | '\'', None) => quote = Some(c),
+            ('(', None) => depth += 1,
+            (')', None) => depth -= 1,
+            (';', None) if depth <= 0 => {
+                parts.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
         }
     }
-    flush(kind, &mut cur, &mut sel);
-    (sel.tag.is_some() || sel.class.is_some() || sel.id.is_some()).then_some(sel)
-}
-
-pub fn parse_decls(s: &str) -> Vec<(String, String)> {
-    s.split(';')
+    parts.push(&s[start..]);
+    parts
+        .into_iter()
         .filter_map(|d| {
             let (k, v) = d.split_once(':')?;
-            let v = v.trim().trim_end_matches("!important").trim();
-            Some((k.trim().to_ascii_lowercase(), v.to_string()))
+            let v = v.trim();
+            let cut = v.rfind('!').filter(|p| v[p + 1..].trim().eq_ignore_ascii_case("important"));
+            let v2 = cut.map_or(v, |p| &v[..p]).trim();
+            Some(Decl { name: k.trim().to_ascii_lowercase(), value: v2.to_string(), important: cut.is_some() })
         })
-        .filter(|(k, v)| !k.is_empty() && !v.is_empty())
+        .filter(|d| !d.name.is_empty() && !d.value.is_empty())
         .collect()
 }
 
@@ -634,5 +733,25 @@ mod tests {
         assert_eq!(t.tag, "table");
         let Node::El(tr) = &t.kids[0] else { panic!() };
         assert_eq!(tr.kids.len(), 2);
+    }
+    #[test]
+    fn stray_quotes() {
+        let d = parse("<p style=\"color:red; lang=\"en\">one</p><img alt=\"the \"big\" one\"><p>two</p>");
+        assert_eq!(d.root.kids.iter().map(text).collect::<String>(), "onetwo");
+    }
+    #[test]
+    fn selectors() {
+        let d = parse("<style>@import url(x);.a > td.b, #n p{color:red!important} @media (max-width:600px){p{color:blue}} @media screen and (min-width:480px){.w{width:50%}} a:hover{color:green}</style>\
+            <table class=a><tr><td class='b c'>x</table>");
+        assert_eq!(d.css.len(), 3);
+        let el = |h: &str| { let Node::El(e) = parse(h).root.kids.remove(0) else { panic!() }; e };
+        let (a, td, p, n) = (el("<div class=a>"), el("<div class='b c'>"), el("<p>"), el("<div id=n>"));
+        let td = El { tag: "td".into(), ..td };
+        assert!(d.css[0].decls[0].important && d.css[0].decls[0].value == "red");
+        assert!(d.css[0].matches(&td, &[&n, &a]));
+        assert!(!d.css[0].matches(&td, &[&a, &n]));
+        assert!(d.css[1].matches(&p, &[&n, &a]));
+        assert!(!d.css[1].matches(&p, &[&a]));
+        assert_eq!(parse_decls("background:url(data:image/png;base64,xx);color:red").len(), 2);
     }
 }

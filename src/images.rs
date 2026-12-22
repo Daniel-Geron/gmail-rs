@@ -62,6 +62,8 @@ pub struct Images {
     tx: Sender<(String, Option<ColorImage>)>,
     rx: Receiver<(String, Option<ColorImage>)>,
     frame: u64,
+    /// counts finished pictures: what was laid out before one arrived is out of date
+    pub loaded: u64,
     dir: PathBuf,
 }
 
@@ -73,7 +75,7 @@ impl Images {
         let (tx, rx) = channel();
         let dir = crate::config::cache_dir().join("img");
         let _ = std::fs::create_dir_all(&dir);
-        Images { ctx: ctx.clone(), pool: Pool::new(4), map: HashMap::new(), tx, rx, frame: 0, dir }
+        Images { ctx: ctx.clone(), pool: Pool::new(4), map: HashMap::new(), tx, rx, frame: 0, loaded: 0, dir }
     }
 
     /// Takes in finished decodes and frees textures not drawn for a while. Once per frame.
@@ -85,6 +87,7 @@ impl Images {
                 None => Entry::Failed,
             };
             self.map.insert(key, e);
+            self.loaded += 1;
         }
         if self.frame % 120 == 0 {
             let f = self.frame;
@@ -114,6 +117,12 @@ impl Images {
             }
         }
         None
+    }
+
+    /// Pictures still on their way.
+    #[cfg(test)]
+    pub fn waiting(&self) -> usize {
+        self.map.values().filter(|e| matches!(e, Entry::Loading)).count()
     }
 
     pub fn known(&self, key: &str) -> bool {

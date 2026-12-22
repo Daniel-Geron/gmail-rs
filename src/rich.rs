@@ -469,7 +469,7 @@ impl Reader {
             }
             _ => {}
         }
-        for (k, v) in crate::html::parse_decls(e.attr("style").unwrap_or("")) {
+        for crate::html::Decl { name: k, value: v, .. } in crate::html::parse_decls(e.attr("style").unwrap_or("")) {
             match k.as_str() {
                 "font-weight" if v == "bold" || v.parse::<u32>().is_ok_and(|w| w >= 600) => a |= BOLD,
                 "font-style" if v == "italic" => a |= ITALIC,

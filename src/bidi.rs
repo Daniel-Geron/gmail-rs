@@ -184,7 +184,8 @@ pub fn fix_job(p: &Painter, job: LayoutJob) -> LayoutJob {
 /// [`fix_job`] with a forced paragraph direction (`Some(true)` = right-to-left, as for a
 /// `dir="rtl"` block); `None` takes it from the first strong letter.
 pub fn fix_job_dir(p: &Painter, job: LayoutJob, rtl: Option<bool>) -> LayoutJob {
-    if !has_rtl(&job.text) {
+    // "-190 ₪" in a right-to-left paragraph has no Hebrew in it, but still reads from the right
+    if !has_rtl(&job.text) && rtl != Some(true) {
         return job;
     }
     let mut job = job;
@@ -371,7 +372,7 @@ impl Tip for egui::Response {
 
 /// Visual runs of one line, left to right: (byte range in `line`, is right-to-left).
 fn line_runs(line: &str, rtl: bool) -> Vec<(std::ops::Range<usize>, bool)> {
-    if !has_rtl(line) {
+    if !has_rtl(line) && !rtl {
         return vec![(0..line.len(), false)];
     }
     let base = if rtl { unicode_bidi::Level::rtl() } else { unicode_bidi::Level::ltr() };

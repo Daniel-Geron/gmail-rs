@@ -26,6 +26,14 @@ pub fn decode_charset(bytes: &[u8], charset: &str) -> String {
     if cs.is_empty() || cs == "utf-8" || cs == "utf8" || cs == "us-ascii" {
         return String::from_utf8_lossy(bytes).into_owned();
     }
+    // Gmail's API hands some bodies over as UTF-8 while the headers still name the old character
+    // set (and some senders mislabel their mail): text that is valid UTF-8 with non-ASCII
+    // letters in it practically never is anything else
+    if !bytes.is_ascii() {
+        if let Ok(t) = std::str::from_utf8(bytes) {
+            return t.to_string();
+        }
+    }
     match encoding_rs::Encoding::for_label(cs.as_bytes()) {
         Some(enc) => enc.decode(bytes).0.into_owned(),
         None => String::from_utf8_lossy(bytes).into_owned(),

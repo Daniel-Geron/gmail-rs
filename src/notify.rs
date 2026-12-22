@@ -11,8 +11,9 @@ use crate::config::{self, NotifyMode, Settings};
 use crate::model::*;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::Data::Xml::Dom::XmlDocument;
 use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
 use windows::core::HSTRING;
@@ -287,29 +288,24 @@ fn wanted(labels: &[String], mode: NotifyMode) -> bool {
     }
 }
 
-/// Checks one account; returns the new mail worth announcing.
-fn check(api: &Api, email: &str, mode: NotifyMode, state: &mut HashMap<String, u64>) -> Result<Vec<Note>, String> {
-    let Some(&start) = state.get(email) else {
-        let (_, h) = api.profile()?;
-        state.insert(email.to_string(), h);
-        return Ok(vec![]);
-    };
+/// Checks one account: where its history is now, and the new mail worth announcing.
+fn check(api: &Api, email: &str, mode: NotifyMode, start: Option<u64>) -> Result<(u64, Vec<Note>), String> {
+    let Some(start) = start else { return Ok((api.profile()?.1, vec![])) };
     let h = match api.history(start) {
         Ok(h) => h,
-        Err(api::HistoryErr::Expired) => {
-            let (_, h) = api.profile()?;
-            state.insert(email.to_string(), h);
-            return Ok(vec![]);
-        }
+        Err(api::HistoryErr::Expired) => return Ok((api.profile()?.1, vec![])),
         Err(api::HistoryErr::Other(e)) => return Err(e),
     };
-    state.insert(email.to_string(), h.history_id.max(start));
     let mut out = vec![];
     for (id, labels) in h.added.iter().take(25) {
         if !wanted(labels, mode) {
             continue;
         }
-        let Ok(v) = api.message_meta(id) else { continue };
+        let v = match api.message_meta(id) {
+            Ok(v) => v,
+            Err(e) if e.starts_with("404") => continue, // deleted already
+            Err(e) => return Err(e),                    // tried again at the next look
+        };
         // labels may have changed since (read on the phone already)
         let now_labels: Vec<String> = v.get("labelIds").and_then(|l| l.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
         if !wanted(&now_labels, mode) {
@@ -326,56 +322,134 @@ fn check(api: &Api, email: &str, mode: NotifyMode, state: &mut HashMap<String, u
             snippet: crate::mime::unescape(v.get("snippet").and_then(|x| x.as_str()).unwrap_or("")),
         });
     }
-    Ok(out)
+    Ok((h.history_id.max(start), out))
 }
 
+/// How often to look for new mail: Gmail's history knows about it within half a second, so this is
+/// nearly all of the delay. (Its live connection, IMAP IDLE, was measured 25 seconds late.)
+const POLL: Duration = Duration::from_secs(5);
+/// The same while nobody is at the PC.
+const POLL_AWAY: Duration = Duration::from_secs(30);
+
+/// Whether the keyboard and mouse haven't been touched for five minutes.
+fn away() -> bool {
+    use windows_sys::Win32::System::SystemInformation::GetTickCount;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut l = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    unsafe { GetLastInputInfo(&mut l) != 0 && GetTickCount().wrapping_sub(l.dwTime) > 300_000 }
+}
+
+/// The thread looking after one account. Dropping it ends it.
+struct Watch {
+    refresh: String,
+    look: mpsc::Sender<()>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.look.send(());
+    }
+}
+
+type State = Arc<Mutex<HashMap<String, u64>>>;
+
+/// Each account has its own thread, so a slow one never holds up the others.
+fn watch(api: Api, email: String, refresh: String, shared: Arc<Shared>, state: State) -> Watch {
+    let (look, looks) = mpsc::channel::<()>();
+    let stop = Arc::new(AtomicBool::new(false));
+    let gone = stop.clone();
+    let _ = std::thread::Builder::new().stack_size(512 * 1024).spawn(move || {
+        let mut counted: Option<Instant> = None;
+        while !gone.load(Ordering::Relaxed) {
+            let mode = Settings::load().notify_mode(&email);
+            let start = state.lock().unwrap().get(&email).copied();
+            match check(&api, &email, mode, start) {
+                Ok((at, notes)) => {
+                    if start != Some(at) {
+                        counted = None;
+                        let mut s = state.lock().unwrap();
+                        if gone.load(Ordering::Relaxed) {
+                            break; // signed out meanwhile
+                        }
+                        s.insert(email.clone(), at);
+                        save_state(&s);
+                    }
+                    if !notes.is_empty() {
+                        shared.notes.lock().unwrap().push_back(notes);
+                        show_now();
+                    }
+                }
+                Err(e) if e == auth::REAUTH => {
+                    let mut r = shared.reauth.lock().unwrap();
+                    if !r.contains(&email) {
+                        r.push(email.clone());
+                    }
+                }
+                Err(_) => {}
+            }
+            if counted.is_none_or(|t| t.elapsed().as_secs() >= 120) {
+                if let Ok(n) = api.unread_count(INBOX) {
+                    let mut u = shared.unread.lock().unwrap();
+                    match u.iter_mut().find(|(e, _)| *e == email) {
+                        Some(x) => x.1 = n,
+                        None => u.push((email.clone(), n)),
+                    }
+                }
+                counted = Some(Instant::now());
+            }
+            let slept = Instant::now();
+            loop {
+                match looks.recv_timeout(POLL) {
+                    // still away: look less often, but at once when they are back
+                    Err(mpsc::RecvTimeoutError::Timeout) if slept.elapsed() < POLL_AWAY && away() => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    _ => break,
+                }
+            }
+            while looks.try_recv().is_ok() {}
+        }
+    });
+    Watch { refresh, look, stop }
+}
+
+/// Shows waiting notifications without waiting for the timer.
+fn show_now() {
+    let h = find_agent();
+    if !h.is_null() {
+        unsafe { PostMessageW(h, WM_TIMER, 1, 0) };
+    }
+}
+
+/// Starts and stops the watching as accounts come, go and change.
 fn worker(client: config::ClientCreds, shared: Arc<Shared>, wake: mpsc::Receiver<()>) {
-    let mut state = load_state();
-    let mut apis: HashMap<String, (String, Api)> = HashMap::new();
-    let mut last_unread: Option<Instant> = None;
+    let state: State = Arc::new(Mutex::new(load_state()));
+    let mut watches: HashMap<String, Watch> = HashMap::new();
     loop {
         let s = Settings::load();
-        let mut unread = vec![];
-        let count_now = last_unread.is_none_or(|t| t.elapsed().as_secs() >= 120);
+        let mut on: HashMap<String, String> = HashMap::new();
         for a in &s.accounts {
-            let mode = s.notify_mode(&a.email);
-            let Some(refresh) = auth::stored_refresh_token(&a.email) else { continue };
-            // a new sign-in replaces the token
-            if apis.get(&a.email).is_none_or(|(r, _)| *r != refresh) {
-                apis.insert(a.email.clone(), (refresh.clone(), Api::new(client.clone(), refresh)));
-            }
-            let api = &apis[&a.email].1;
-            if mode == NotifyMode::Off {
-                state.remove(&a.email);
-            } else {
-                match check(api, &a.email, mode, &mut state) {
-                    Ok(notes) if !notes.is_empty() => shared.notes.lock().unwrap().push_back(notes),
-                    Ok(_) => {}
-                    Err(e) if e == auth::REAUTH => {
-                        let mut r = shared.reauth.lock().unwrap();
-                        if !r.contains(&a.email) {
-                            r.push(a.email.clone());
-                        }
-                    }
-                    Err(_) => {}
-                }
-            }
-            if count_now {
-                if let Ok(n) = api.unread_count(INBOX) {
-                    unread.push((a.email.clone(), n));
+            if s.notify_mode(&a.email) != NotifyMode::Off {
+                if let Some(refresh) = auth::stored_refresh_token(&a.email) {
+                    on.insert(a.email.clone(), refresh);
                 }
             }
         }
-        if count_now {
-            last_unread = Some(Instant::now());
-            *shared.unread.lock().unwrap() = unread;
+        // signed out, turned off, or signed in anew (which replaces the token)
+        watches.retain(|email, w| on.get(email) == Some(&w.refresh));
+        state.lock().unwrap().retain(|k, _| on.contains_key(k));
+        shared.unread.lock().unwrap().retain(|(k, _)| on.contains_key(k));
+        for (email, refresh) in on {
+            if !watches.contains_key(&email) {
+                let api = Api::new(client.clone(), refresh.clone());
+                watches.insert(email.clone(), watch(api, email, refresh, shared.clone(), state.clone()));
+            }
         }
-        // forget accounts that were signed out
-        state.retain(|k, _| s.accounts.iter().any(|a| a.email == *k));
-        save_state(&state);
-        match wake.recv_timeout(std::time::Duration::from_secs(30)) {
+        match wake.recv_timeout(Duration::from_secs(30)) {
+            Ok(()) => watches.values().for_each(|w| drop(w.look.send(()))),
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            _ => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
 }
@@ -450,7 +524,8 @@ fn tick(a: &mut Agent) {
     }
     let paused = a.paused_until.is_some_and(|t| Instant::now() < t);
     // tray tooltip: unread per account
-    let unread = a.shared.unread.lock().unwrap().clone();
+    let mut unread = a.shared.unread.lock().unwrap().clone();
+    unread.sort_by_key(|(e, _)| s.accounts.iter().position(|x| x.email == *e));
     let mut tip = "gmail-rs".to_string();
     for (e, n) in &unread {
         tip += &format!("\n{e}: {n} unread");
@@ -536,7 +611,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 CMD_OPEN => open_app(),
                 CMD_PAUSE => {
                     let paused = a.paused_until.is_some_and(|t| Instant::now() < t);
-                    a.paused_until = if paused { None } else { Some(Instant::now() + std::time::Duration::from_secs(3600)) };
+                    a.paused_until = if paused { None } else { Some(Instant::now() + Duration::from_secs(3600)) };
                 }
                 CMD_SYNC => {
                     a.reauth_shown.clear();
@@ -675,4 +750,33 @@ fn pct_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// How long after a mail lands in the inbox the watcher has read it. Puts mails (already read, so
+/// nothing is announced) into the inbox of `GM_SEND_TEST` and bins them again.
+#[test]
+#[ignore]
+fn watch_speed() {
+    let Ok(email) = std::env::var("GM_SEND_TEST") else { return };
+    let refresh = auth::stored_refresh_token(&email).unwrap();
+    let api = Api::new(config::load_client().unwrap(), refresh.clone());
+    let state: State = Arc::new(Mutex::new(load_state()));
+    let w = watch(api.clone(), email.clone(), refresh, Arc::new(Shared::default()), state.clone());
+    std::thread::sleep(Duration::from_secs(3));
+    for i in 0..4 {
+        let at = || state.lock().unwrap().get(&email).copied();
+        let before = at();
+        let raw = format!("From: gmail-rs <{email}>\r\nTo: {email}\r\nSubject: gmail-rs speed test {i}\r\n\r\nA test, deleted again.");
+        let t = Instant::now();
+        let thread = api.put_in_inbox(raw.as_bytes()).unwrap();
+        while at() == before && t.elapsed() < Duration::from_secs(40) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let took = t.elapsed();
+        api.trash_threads(&[thread], false).unwrap();
+        eprintln!("seen after {took:?} (away: {})", away());
+        assert!(took < Duration::from_secs(35));
+        std::thread::sleep(Duration::from_millis(5500 + i * 1300)); // the binning is seen too
+    }
+    drop(w);
 }

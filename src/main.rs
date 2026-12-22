@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![allow(deprecated)]
 
+#[cfg(test)]
+mod shots;
 mod anim;
 mod api;
 mod app;
@@ -14,6 +16,7 @@ mod html;
 #[allow(dead_code)]
 mod icon;
 mod images;
+mod layout;
 mod list;
 mod mail;
 mod mime;

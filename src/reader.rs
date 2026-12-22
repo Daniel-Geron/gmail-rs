@@ -5,7 +5,8 @@ use crate::app::{Act, App};
 use crate::bidi::Tip;
 use crate::compose::Kind;
 use crate::model::*;
-use crate::render::{Compiler, View};
+use crate::layout::{Body, View};
+use crate::render::Compiler;
 use crate::theme::{bold, font, hex, icon, icon_font, label_colors};
 use crate::widgets::{avatar, icon_btn, outline, thousands};
 use egui::{Align, Align2, Color32, CornerRadius, Frame, Id, Layout, Margin, Rect, RichText, Sense, Stroke, pos2, vec2};
@@ -378,14 +379,15 @@ impl App {
                 (None, Some(t)) => (crate::render::plain(t, true), false),
                 _ => (vec![], false),
             };
-            self.bodies.insert(m.id.clone(), (blocks, remote));
+            self.bodies.insert(m.id.clone(), Body::new(blocks, remote));
             if self.bodies.len() > 60 {
                 // forget bodies of conversations not open
                 let keep: Vec<String> = self.acct().and_then(|a| self.open.as_ref().and_then(|o| a.threads.get(o))).map(|t| t.messages.iter().map(|m| m.id.clone()).collect()).unwrap_or_default();
                 self.bodies.retain(|k, _| keep.contains(k));
             }
         }
-        let (blocks, remote) = self.bodies.get(&m.id).cloned().unwrap_or_default();
+        let Some(mut body) = self.bodies.remove(&m.id) else { return };
+        let remote = body.remote;
         let show_images = self.s.images || self.allow_images.contains(&m.id);
         if remote && !show_images {
             ui.horizontal(|ui| {
@@ -437,13 +439,14 @@ impl App {
                     hovered: None,
                     salt: Id::new(("body", &m.id)),
                 };
-                v.blocks(ui, &blocks, None);
+                v.show(ui, &mut body);
                 clicked = v.clicked.take();
                 if let Some(h) = v.hovered.take() {
                     self.hover_link = Some(h);
                 }
             });
         });
+        self.bodies.insert(m.id.clone(), body);
         if let Some(l) = clicked {
             self.acts.push(Act::Link(l));
         }
@@ -514,7 +517,8 @@ impl App {
                 let g = crate::bidi::layout(ui.painter(), job);
                 ui.painter().galley(pos2(strip.left() + 10.0, strip.top() + 4.0), g, pal.text);
                 crate::bidi::text(ui.painter(), pos2(strip.left() + 10.0, strip.bottom() - 9.0), Align2::LEFT_CENTER, human_size(a.size), font(11.0), pal.faint);
-                if resp.hovered() {
+                // not `hovered()`: the buttons on the card take that away, and would flicker
+                if resp.contains_pointer() {
                     ui.painter().rect_filled(r, CornerRadius::same(8), Color32::from_black_alpha(110));
                     let d = Rect::from_center_size(r.center() + vec2(-22.0, -10.0), vec2(36.0, 36.0));
                     let o = Rect::from_center_size(r.center() + vec2(22.0, -10.0), vec2(36.0, 36.0));

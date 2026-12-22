@@ -28,6 +28,10 @@ pub fn agent() -> &'static ureq::Agent {
             .http_status_as_error(false)
             .timeout_global(Some(Duration::from_secs(30)))
             .user_agent("gmail-rs")
+            // a connection per account stays open between two looks for new mail
+            .max_idle_connections(16)
+            .max_idle_connections_per_host(12)
+            .max_idle_age(Duration::from_secs(40))
             .build()
             .into()
     })

@@ -406,6 +406,13 @@ impl Api {
         self.post(&format!("messages/{id}/modify"), &json!({ "addLabelIds": add, "removeLabelIds": remove })).map(|_| ())
     }
 
+    /// Adds a message to the inbox without sending it. Returns its conversation.
+    #[cfg(test)]
+    pub fn put_in_inbox(&self, raw: &[u8]) -> Result<String, String> {
+        let v = self.post("messages", &serde_json::json!({ "raw": crate::mime::b64url(raw), "labelIds": ["INBOX"] }))?;
+        Ok(v.get("threadId").and_then(|x| x.as_str()).unwrap_or("").to_string())
+    }
+
     pub fn trash_threads(&self, ids: &[String], undo: bool) -> Result<(), String> {
         for id in ids {
             self.request("POST", &format!("{BASE}threads/{id}/{}", if undo { "untrash" } else { "trash" }), None)?;
@@ -539,12 +546,12 @@ pub fn enable_url(client: &ClientCreds) -> String {
     format!("https://console.cloud.google.com/apis/library/gmail.googleapis.com?project={project}")
 }
 
-/// `GM_API_LOG=path` logs every request (to find what uses up the API quota).
 /// The size of the mail in a request.
 fn big(body: &Value) -> usize {
     body.get("raw").or_else(|| body.pointer("/message/raw")).and_then(|r| r.as_str()).map_or(0, str::len)
 }
 
+/// `GM_API_LOG=path` logs every request (to find what uses up the API quota).
 fn trace(what: &str) {
     if let Some(p) = std::env::var_os("GM_API_LOG") {
         use std::io::Write;

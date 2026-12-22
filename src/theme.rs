@@ -363,6 +363,17 @@ fn map_file(path: &std::path::Path) -> Option<&'static [u8]> {
     }
 }
 
+/// Fonts mail commonly names (the family, its file and its bold file).
+pub const MAIL_FONTS: &[(&str, &str, &str)] = &[
+    ("arial", "arial.ttf", "arialbd.ttf"),
+    ("times new roman", "times.ttf", "timesbd.ttf"),
+    ("georgia", "georgia.ttf", "georgiab.ttf"),
+    ("verdana", "verdana.ttf", "verdanab.ttf"),
+    ("tahoma", "tahoma.ttf", "tahomabd.ttf"),
+    ("trebuchet ms", "trebuc.ttf", "trebucbd.ttf"),
+    ("calibri", "calibri.ttf", "calibrib.ttf"),
+];
+
 /// Uses the fonts Windows already has (Segoe UI, Segoe Fluent Icons, Segoe UI Emoji) instead
 /// of bundling any.
 pub fn setup_fonts(ctx: &egui::Context) {
@@ -410,6 +421,18 @@ pub fn setup_fonts(ctx: &egui::Context) {
     }
     mono.extend(prop.iter().filter(|n| n.as_str() != "icons").cloned());
     fonts.families.insert(FontFamily::Monospace, mono);
+    // the fonts mail asks for by name
+    for (name, files, bold_files) in MAIL_FONTS {
+        for (kind, file, rest) in [("", files, &prop), (" bold", bold_files, &boldf)] {
+            let key = format!("{name}{kind}");
+            let mut fam = rest.clone();
+            if let Some(b) = read_first(&[file]) {
+                fonts.font_data.insert(key.clone(), Arc::new(FontData::from_static(b)));
+                fam.insert(0, key.clone());
+            }
+            fonts.families.insert(FontFamily::Name(key.into()), fam);
+        }
+    }
     fonts.families.insert(FontFamily::Name("bold".into()), boldf);
     fonts.families.insert(FontFamily::Name("icons".into()), iconf);
     ctx.set_fonts(fonts);

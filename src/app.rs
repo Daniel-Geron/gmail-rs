@@ -9,7 +9,6 @@ use crate::config::{self, AccountInfo, ClientCreds, Settings, ThemePref};
 use crate::images::Images;
 use crate::mail::{self, Account, Ev, Folder, Hub, List, Purpose};
 use crate::model::*;
-use crate::render::Block;
 use crate::theme::{self, Pal};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -139,7 +138,7 @@ pub struct App {
     pub account_menu_frame: u64,
     pub nav_more: bool,
     pub nav_cats: bool,
-    pub bodies: HashMap<String, (Vec<Block>, bool)>,
+    pub bodies: HashMap<String, crate::layout::Body>,
     pub expanded: HashSet<String>,
     pub show_all_msgs: bool,
     pub allow_images: HashSet<String>,
@@ -2142,11 +2141,11 @@ impl crate::backend::App for App {
             self.check_open_request();
         }
         if !self.demo && !self.accts.is_empty() {
-            // the shown account: changes every 20 s; the others' unread counts every minute
+            // the shown account: changes every 10 s; the others' unread counts every minute
             // (with the combined inbox on screen every account is)
             for i in 0..self.accts.len() {
                 let a = &self.accts[i];
-                if (i == self.cur || self.folder.is_unified()) && t - a.last_poll > 20.0 && !a.polling && a.api.is_some() {
+                if (i == self.cur || self.folder.is_unified()) && t - a.last_poll > 10.0 && !a.polling && a.api.is_some() {
                     self.poll(i);
                 }
             }
@@ -2158,7 +2157,7 @@ impl crate::backend::App for App {
                     }
                 }
             }
-            ctx.request_repaint_after(std::time::Duration::from_secs(20));
+            ctx.request_repaint_after(std::time::Duration::from_secs(10));
         }
         self.flush_sends();
         self.autosave();
