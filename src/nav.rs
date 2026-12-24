@@ -50,8 +50,13 @@ impl App {
             self.nav_item(ui, icon::DRAFT, "Drafts", Folder::Label(DRAFT.into()), false, total(DRAFT), false);
             // More / Less
             let more = self.nav_more;
-            if self.nav_row(ui, if more { icon::UP } else { icon::DOWN }, if more { "Less" } else { "More" }, false, 0, false, None).clicked() {
+            let more_row = self.nav_row(ui, if more { icon::UP } else { icon::DOWN }, if more { "Less" } else { "More" }, false, 0, false, None);
+            if more_row.clicked() {
                 self.nav_more = !more;
+            }
+            // dragging mail over "More" opens it, to reach Spam and Trash
+            if self.dragging.is_some() && ui.rect_contains_pointer(more_row.rect) {
+                self.nav_more = true;
             }
             if self.nav_more {
                 self.nav_item(ui, icon::IMPORTANT, "Important", Folder::Label(IMPORTANT.into()), false, 0, false);
@@ -88,10 +93,12 @@ impl App {
             } else {
                 ui.add_space(8.0);
             }
-            let mut user: Vec<Label> = labels.iter().filter(|l| !l.system && l.list_visibility != "labelHide").cloned().collect();
+            // hidden labels are under "More", like Gmail's
+            let more_open = self.nav_more;
+            let mut user: Vec<Label> = labels.iter().filter(|l| !l.system && (l.list_visibility != "labelHide" || more_open)).cloned().collect();
             user.sort_by_key(|l| l.name.to_lowercase());
             for l in user {
-                if l.list_visibility == "labelShowIfUnread" && l.threads_unread == 0 {
+                if l.list_visibility == "labelShowIfUnread" && l.threads_unread == 0 && !more_open {
                     continue;
                 }
                 let depth = l.name.matches('/').count();
@@ -100,20 +107,123 @@ impl App {
                 let color = if l.color.is_some() { bg } else { pal.dim };
                 let on = self.folder == Folder::Label(l.id.clone());
                 let r = self.nav_row(ui, icon::LABEL, &short, on, l.threads_unread, true, Some((color, depth)));
+                self.drop_target(ui, r.rect, &Folder::Label(l.id.clone()), &l.name);
                 if r.clicked() {
                     self.acts.push(Act::Go(Folder::Label(l.id.clone())));
                 }
-                r.tip(&l.name);
+                self.label_menu(&r, &l);
+                let hidden = l.list_visibility == "labelHide" || l.list_visibility == "labelShowIfUnread" && l.threads_unread == 0;
+                r.tip(if hidden { format!("{}\nHidden from the list (right-click to show it)", l.name) } else { l.name.clone() });
             }
             ui.add_space(16.0);
+        });
+    }
+
+    /// Right-click on a label: color, rename, list visibility, sublabel, delete.
+    fn label_menu(&mut self, r: &egui::Response, l: &Label) {
+        let pal = self.pal;
+        r.context_menu(|ui| {
+            ui.set_min_width(210.0);
+            ui.menu_button("Label color", |ui| {
+                egui::Grid::new(("label_colors", &l.id)).spacing(vec2(6.0, 6.0)).show(ui, |ui| {
+                    for (k, (bg, fg)) in LABEL_COLORS.iter().enumerate() {
+                        let (sr, sresp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+                        let c = crate::render::parse_color(bg).unwrap_or(pal.chip);
+                        ui.painter().rect_filled(sr.shrink(2.0), CornerRadius::same(5), c);
+                        if sresp.hovered() {
+                            ui.painter().rect_stroke(sr, CornerRadius::same(6), egui::Stroke::new(1.5, pal.text), egui::StrokeKind::Inside);
+                        }
+                        if l.color.as_ref().is_some_and(|x| x.0.eq_ignore_ascii_case(bg)) {
+                            let f = crate::render::parse_color(fg).unwrap_or(Color32::WHITE);
+                            crate::bidi::text(ui.painter(), sr.center(), Align2::CENTER_CENTER, icon::CHECK, icon_font(11.0), f);
+                        }
+                        if sresp.clicked() {
+                            self.acts.push(Act::EditLabel { id: l.id.clone(), name: None, color: Some((bg.to_string(), fg.to_string())), show: None });
+                            ui.close();
+                        }
+                        if k % 8 == 7 {
+                            ui.end_row();
+                        }
+                    }
+                });
+            });
+            if ui.button("Edit").clicked() {
+                self.popup = Some(Popup::EditLabel { id: l.id.clone(), name: l.name.clone() });
+            }
+            ui.menu_button("In the label list", |ui| {
+                for (v, txt) in [("labelShow", "Show"), ("labelShowIfUnread", "Show if unread"), ("labelHide", "Hide (it moves under More)")] {
+                    if ui.radio(l.list_visibility == v, txt).clicked() {
+                        self.acts.push(Act::EditLabel { id: l.id.clone(), name: None, color: None, show: Some(v.to_string()) });
+                        ui.close();
+                    }
+                }
+            });
+            if ui.button("Add sublabel").clicked() {
+                self.popup = Some(Popup::NewLabel { name: format!("{}/", l.name), apply: vec![] });
+            }
+            ui.separator();
+            if ui.button(crate::bidi::wt(ui, format!("Remove label \"{}\"", l.name.rsplit('/').next().unwrap_or(&l.name)))).clicked() {
+                self.popup = Some(Popup::Confirm { text: format!("Delete the label \"{}\"? Its conversations stay in your mail; they only lose this label.", l.name), ok: "Delete".into(), act: Act::DeleteLabel(l.id.clone()) });
+            }
         });
     }
 
     fn nav_item(&mut self, ui: &mut egui::Ui, ic: &str, name: &str, f: Folder, force_on: bool, count: u32, bold_count: bool) {
         let on = force_on || self.folder == f;
         let r = self.nav_row(ui, ic, name, on, count, bold_count, None);
+        self.drop_target(ui, r.rect, &f, name);
         if r.clicked() {
             self.acts.push(Act::Go(f));
+        }
+    }
+
+    /// While conversations are dragged from the list: light up the folder or label under the
+    /// pointer, and move them there when they're let go.
+    fn drop_target(&mut self, ui: &egui::Ui, r: egui::Rect, f: &Folder, name: &str) {
+        let Some(ids) = self.dragging.clone() else { return };
+        let mixed = self.by_owner(&ids).len() > 1 || ids.first().is_some_and(|id| self.owner(id) != self.cur);
+        let ok = match f {
+            Folder::Inbox => true,
+            Folder::Label(l) if [STARRED, IMPORTANT, SPAM, TRASH].contains(&l.as_str()) => true,
+            // labels belong to one account
+            Folder::Label(l) => !mixed && !l.starts_with("CATEGORY_") && ![SENT, DRAFT, "SCHEDULED"].contains(&l.as_str()) && self.folder != *f,
+            _ => false,
+        };
+        if !ok || !ui.rect_contains_pointer(r) {
+            return;
+        }
+        let pal = self.pal;
+        ui.painter().rect_filled(r, CornerRadius::same(16), pal.accent.gamma_multiply(0.18));
+        ui.painter().rect_stroke(r, CornerRadius::same(16), egui::Stroke::new(1.5, pal.accent), egui::StrokeKind::Inside);
+        if !ui.input(|i| i.pointer.any_released()) {
+            return;
+        }
+        self.dragging = None;
+        let n = ids.len();
+        let what = if n == 1 { "Conversation".to_string() } else { format!("{n} conversations") };
+        let home = self.folder.home_label().map(String::from);
+        let in_trash = self.folder == Folder::Label(TRASH.into());
+        match f {
+            Folder::Label(l) if l == TRASH => self.acts.push(Act::Trash(ids)),
+            _ if in_trash => self.acts.push(Act::Untrash(ids)),
+            Folder::Label(l) if l == STARRED || l == IMPORTANT => {
+                self.acts.push(Act::Modify { ids, add: vec![l.clone()], remove: vec![], toast: Some(if l == STARRED { format!("{what} starred.") } else { format!("{what} marked as important.") }), drop: false, undo: true });
+            }
+            Folder::Label(l) if l == SPAM => {
+                self.acts.push(Act::Modify { ids, add: vec![SPAM.into()], remove: vec![INBOX.into()], toast: Some(format!("{what} marked as spam.")), drop: true, undo: true });
+            }
+            Folder::Inbox => {
+                let remove: Vec<String> = home.into_iter().filter(|h| h != INBOX).chain(self.folder.eq(&Folder::Label(SPAM.into())).then(|| SPAM.to_string())).collect();
+                let drop = !remove.is_empty();
+                self.acts.push(Act::Modify { ids, add: vec![INBOX.into()], remove, toast: Some(format!("{what} moved to Inbox.")), drop, undo: true });
+            }
+            Folder::Label(l) => {
+                // like "Move to": out of the folder it's in, into the label
+                let remove: Vec<String> = home.into_iter().filter(|h| h != l).collect();
+                let drop = !remove.is_empty();
+                self.acts.push(Act::Modify { ids, add: vec![l.clone()], remove, toast: Some(format!("{what} moved to \"{name}\".")), drop, undo: true });
+            }
+            _ => {}
         }
     }
 
@@ -158,3 +268,10 @@ impl App {
 }
 
 use egui::RichText;
+
+/// Label colors Gmail accepts (background, text): its own color menu's.
+const LABEL_COLORS: [(&str, &str); 24] = [
+    ("#fb4c2f", "#ffffff"), ("#ffad47", "#ffffff"), ("#fad165", "#000000"), ("#16a766", "#ffffff"), ("#43d692", "#ffffff"), ("#4a86e8", "#ffffff"), ("#a479e2", "#ffffff"), ("#f691b3", "#ffffff"),
+    ("#cc3a21", "#ffffff"), ("#eaa041", "#ffffff"), ("#f2c960", "#000000"), ("#149e60", "#ffffff"), ("#3dc789", "#ffffff"), ("#3c78d8", "#ffffff"), ("#8e63ce", "#ffffff"), ("#e07798", "#ffffff"),
+    ("#000000", "#ffffff"), ("#434343", "#ffffff"), ("#666666", "#ffffff"), ("#999999", "#ffffff"), ("#cccccc", "#000000"), ("#f6c5be", "#000000"), ("#c9daf8", "#000000"), ("#b9e4d0", "#000000"),
+];

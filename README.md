@@ -6,14 +6,17 @@ No Electron, no browser engine, no GPU driver: one `gmail-rs.exe` that opens ins
 
 - 📬 Gmail's layout: opens in **All Mail**, labels with colors, Inbox, Starred, Important, Sent, Drafts, Spam, Trash, search with Gmail's operators. Inbox tabs (Primary, Promotions, Social, Updates), importance markers and the "Inbox" chip are there if you want them (Settings), off by default
 - 👥 **Several accounts at once**: switch with one click on their avatars in the top bar (each shows its unread count) or with **Ctrl+1…9**, or read them together in **All inboxes**, one list with each account's picture on its mail (search there looks in every account)
-- 🔔 **Notifications for every signed-in account**, even when the window is closed, with **Archive** and **Mark as read** buttons. Clicking one opens that message in the right account. Over 60 notification sounds, and each account can have its own
+- 🔔 **Notifications for every signed-in account**, even when the window is closed, with **Archive** and **Mark as read** buttons (and **Copy code** when the mail has a sign-in code). Clicking one opens that message in the right account. Over 60 notification sounds, and each account can have its own
 - ✉️ Real HTML mail: tables, images, buttons, links, quoted text folded behind "•••", dark mode that keeps newsletters readable
 - 🎨 16 color themes (Ocean, Forest, Sunset, Grape, Sepia, pure Black for OLED…), each in light and dark, following Windows or set by hand, and zoom for a bigger or smaller look
-- ✍️ Compose, reply, reply all and forward, with bold, italic, links and lists, attachments (drag files in, or paste a screenshot), Cc/Bcc, address suggestions, autosaved drafts and **Undo send**. It asks before sending without a subject or a file you wrote about, and nothing is lost if you close the window right after typing or while offline
+- ✍️ Compose, reply, reply all and forward, with bold, italic, links and lists, attachments (drag files in, or paste a screenshot), Cc/Bcc, address suggestions, **spell check** (English and Hebrew, right-click for suggestions), autosaved drafts and **Undo send**. It asks before sending without a subject or a file you wrote about, and nothing is lost if you close the window right after typing or while offline
 - ↩️ Undo for archive, delete, spam, label changes and discarded drafts
+- 🧹 Gmail's little helpers: **Unsubscribe** next to the sender (one click where the sender supports it), a **Copy code** button on verification mails, a sender card with their other mail, **Download all** attachments, and right-click on links to copy them
+- 🔎 Search suggests your recent searches and people as you type, and the results have quick filters (time, unread, attachment, starred)
+- 🗂️ Drag conversations onto a label, Inbox, Spam or Trash; right-click a label to change its color, rename it, hide it or add a sublabel
 - ↔️ Real right-to-left support for Hebrew and Arabic, including mixed Hebrew/English lines, in the list, messages, menus and while typing
 - ✨ Smooth motion: popups and dialogs spring in and out, buttons dip when pressed, pages slide and fade (follows Windows' "Animation effects" setting)
-- ⌨️ The Gmail keyboard shortcuts you already know (c, r, a, f, e, #, s, u, j/k, /, g then i, ? for the list), plus the arrow keys and Shift+click to select a range
+- ⌨️ The Gmail keyboard shortcuts you already know (c, r, a, f, e, #, s, u, j/k, n/p, ; and :, /, g then i, ? for the list), plus the arrow keys, Shift+click to select a range, Ctrl+N, Ctrl+Z and the mouse's back and forward buttons
 - 🔒 Your mail goes only between your PC and Google, through your own OAuth client
 
 `gmail-rs.exe --demo` shows made-up mail for three fake accounts (one in Hebrew) and needs no Google account.

@@ -491,6 +491,16 @@ impl Api {
         })
     }
 
+    /// Renames a label, or changes its color or whether it's in the label list.
+    pub fn update_label(&self, id: &str, body: &Value) -> Result<(), String> {
+        self.request("PATCH", &format!("{BASE}labels/{}", auth::enc(id)), Some(body)).map(|_| ())
+    }
+
+    /// Deletes a label (the mail keeps everything else).
+    pub fn delete_label(&self, id: &str) -> Result<(), String> {
+        self.request("DELETE", &format!("{BASE}labels/{}", auth::enc(id)), None).map(|_| ())
+    }
+
     /// Every message id matching a search (for "Select all conversations that match").
     /// Exactly how many threads match, up to 500 (one id-only request; Gmail's own
     /// resultSizeEstimate is often just "201").

@@ -85,6 +85,30 @@ pub fn avatar(ui: &Ui, images: &mut Images, r: Rect, name: &str, email: &str, pi
     crate::bidi::text(ui.painter(), r.center(), Align2::CENTER_CENTER, letter, font(rad * 1.05), Color32::WHITE);
 }
 
+/// A search filter chip ("Is unread", "Any time ▾"): outlined, tinted with a check when on.
+pub fn filter_chip(ui: &mut Ui, text: &str, on: bool, menu: bool, pal: &crate::theme::Pal) -> Response {
+    let fg = if on { pal.nav_on_text } else { pal.text };
+    let galley = crate::bidi::no_wrap(ui.painter(), text.to_string(), font(13.0), fg);
+    let lead = if on { 22.0 } else { 0.0 };
+    let tail = if menu { 18.0 } else { 0.0 };
+    let (r, resp) = ui.allocate_exact_size(vec2(galley.size().x + 24.0 + lead + tail, 32.0), Sense::click());
+    let fill = if on { pal.nav_on } else if resp.hovered() { pal.hover } else { Color32::TRANSPARENT };
+    ui.painter().rect_filled(r, CornerRadius::same(8), fill);
+    if !on {
+        ui.painter().rect_stroke(r.shrink(0.5), CornerRadius::same(8), egui::Stroke::new(1.0, pal.line), egui::StrokeKind::Inside);
+    }
+    let mut x = r.left() + 12.0;
+    if on {
+        crate::bidi::text(ui.painter(), egui::pos2(x + 7.0, r.center().y), Align2::CENTER_CENTER, crate::theme::icon::CHECK, icon_font(12.0), fg);
+        x += lead;
+    }
+    ui.painter().galley(egui::pos2(x, r.center().y - galley.size().y / 2.0), galley, fg);
+    if menu {
+        crate::bidi::text(ui.painter(), egui::pos2(r.right() - 16.0, r.center().y), Align2::CENTER_CENTER, crate::theme::icon::DOWN, icon_font(9.0), fg);
+    }
+    resp
+}
+
 /// A small rounded label chip.
 pub fn chip(ui: &mut Ui, text: &str, bg: Color32, fg: Color32, size: f32) -> Response {
     let galley = crate::bidi::no_wrap(ui.painter(), text.to_string(), font(size), fg);

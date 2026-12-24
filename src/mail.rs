@@ -217,6 +217,8 @@ pub enum Purpose {
     /// a picture shown in the mail (key for the image cache)
     Inline,
     Save(std::path::PathBuf),
+    /// one of several saved together ("Download all"): one message and one folder window at the end
+    SaveSome(std::path::PathBuf),
     Open(String),
 }
 
@@ -243,6 +245,8 @@ pub enum Ev {
     Profile { acct: String, res: Result<crate::auth::UserInfo, String> },
     NewLabel { acct: String, res: Result<Label, String>, apply_to: Vec<String> },
     AllIds { acct: String, res: Result<Vec<String>, String> },
+    /// the one-click unsubscribe request went through (or not: then its page is opened)
+    Unsubscribed { who: String, url: String, ok: bool },
 }
 
 pub struct Hub {

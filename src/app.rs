@@ -46,6 +46,8 @@ pub enum Act {
     Search(String),
     Link(String),
     Download { msg: String, att: usize, open: bool },
+    /// every attachment of a message into Downloads
+    DownloadAll(String),
     ShowOriginal(String),
     Neighbor(i32),
     Undo(u64),
@@ -56,6 +58,11 @@ pub enum Act {
     Settings,
     ComposeNew,
     AllowImages(String),
+    Toast(String),
+    /// a label of the shown account: new name (sublabels follow), color (background, text),
+    /// list visibility (labelShow / labelShowIfUnread / labelHide)
+    EditLabel { id: String, name: Option<String>, color: Option<(String, String)>, show: Option<String> },
+    DeleteLabel(String),
 }
 
 #[derive(Clone)]
@@ -90,6 +97,10 @@ pub enum Popup {
     /// the link dialog of the message being written with this id
     Link { compose: u64, sel: (usize, usize), text: String, url: String, first: bool },
     Help,
+    /// renaming a label
+    EditLabel { id: String, name: String },
+    /// "Unsubscribe from …?": the sender's name, the account the mail came to, and its links
+    Unsubscribe { who: String, acct: String, http: Option<String>, mailto: Option<String>, one_click: bool },
 }
 
 pub struct App {
@@ -156,6 +167,19 @@ pub struct App {
     pub last_open_check: f64,
     pub hovered_row: Option<String>,
     pub drag_label: Option<String>,
+    /// the list under the search box (recent searches, people) and its highlighted row
+    pub search_menu: bool,
+    pub search_pick: Option<usize>,
+    pub search_menu_rect: Option<egui::Rect>,
+    /// conversations being dragged from the list onto a folder or label on the left
+    pub dragging: Option<Vec<String>>,
+    /// the conversation closed last (the mouse's forward button opens it again)
+    pub last_closed: Option<String>,
+    /// "Download all": files still to come, how many there were, the last one saved
+    pub saving_all: (usize, usize, Option<std::path::PathBuf>),
+    /// the message `n` / `p` are at in the open conversation, and one to scroll to
+    pub msg_focus: Option<usize>,
+    pub scroll_to_msg: Option<String>,
 }
 
 pub fn now(ctx: &egui::Context) -> f64 {
@@ -164,7 +188,7 @@ pub fn now(ctx: &egui::Context) -> f64 {
 
 impl App {
     pub fn new(ctx: &egui::Context) -> App {
-        let demo = std::env::args().any(|a| a == "--demo");
+        let demo = std::env::args().any(|a| a == "--demo") || std::env::var_os("GM_DEMO").is_some();
         theme::setup_fonts(ctx);
         crate::images::prune_cache();
         let mut s = Settings::load();
@@ -259,6 +283,14 @@ impl App {
             last_open_check: 0.0,
             hovered_row: None,
             drag_label: None,
+            search_menu: false,
+            search_pick: None,
+            search_menu_rect: None,
+            dragging: None,
+            msg_focus: None,
+            scroll_to_msg: None,
+            saving_all: (0, 0, None),
+            last_closed: None,
             s,
         };
         if cfg!(not(test)) && !app.demo && !app.accts.is_empty() {
@@ -568,6 +600,8 @@ impl App {
         self.thread_error = None;
         self.show_all_msgs = false;
         self.expanded.clear();
+        self.msg_focus = None;
+        self.scroll_to_msg = None;
         self.page = Page::Mail;
         let cur = self.cur;
         let demo = self.demo;
@@ -880,10 +914,21 @@ impl App {
                     }
                 }
             }
+            Ev::Unsubscribed { who, url, ok } => {
+                if ok {
+                    self.toast(format!("Unsubscribed from {who}. It can take a few days for their mail to stop."), None);
+                } else {
+                    self.toast(format!("{who} didn't take the request. Their page is open in your browser to finish there."), None);
+                    crate::sys::launch(url);
+                }
+            }
             Ev::Done { acct, what, res } => {
                 if let Err(e) = res {
                     self.toast(format!("Couldn't {what}: {e}"), None);
                     if let Some(i) = self.idx_of(&acct) {
+                        if what.contains("label") {
+                            self.load_labels(i); // undo what was changed here already
+                        }
                         self.account_error(i, e);
                         if self.folder.is_unified() {
                             self.load_list_of(i, 0, true);
@@ -986,12 +1031,29 @@ impl App {
                         }
                     }
                 }
+                (res, Purpose::SaveSome(path)) => {
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    match res.and_then(|b| std::fs::write(&path, b).map_err(|e| e.to_string())) {
+                        Ok(()) => self.saving_all.2 = Some(path),
+                        Err(e) => {
+                            self.toast(format!("Couldn't save {name}: {e}"), None);
+                        }
+                    }
+                    self.saving_all.0 = self.saving_all.0.saturating_sub(1);
+                    if self.saving_all.0 == 0 {
+                        if let Some(last) = self.saving_all.2.take() {
+                            let n = self.saving_all.1;
+                            self.toast(format!("Saved {n} attachments to Downloads"), None);
+                            crate::sys::reveal(&last);
+                        }
+                    }
+                }
                 (Ok(b), Purpose::Open(name)) => {
                     let dir = std::env::temp_dir().join("gmail-rs");
                     let _ = std::fs::create_dir_all(&dir);
                     let path = dir.join(crate::sys::safe_name(&name));
                     if std::fs::write(&path, b).is_ok() {
-                        let _ = open::that_detached(&path);
+                        crate::sys::launch(&path);
                     }
                 }
                 (Err(e), _) => {
@@ -1491,7 +1553,7 @@ impl App {
                 self.open_thread(&id);
             }
             Act::CloseThread => {
-                self.open = None;
+                self.last_closed = self.open.take();
             }
             Act::Go(f) => {
                 self.page = Page::Mail;
@@ -1620,6 +1682,18 @@ impl App {
             Act::SignOut(i) => self.sign_out(i),
             Act::Search(q) => {
                 let q = q.trim().to_string();
+                if !q.is_empty() && !self.demo {
+                    // for the list under the search box
+                    self.s.recent_searches.retain(|r| *r != q);
+                    self.s.recent_searches.insert(0, q.clone());
+                    self.s.recent_searches.truncate(12);
+                    self.s.save();
+                } else if !q.is_empty() {
+                    self.s.recent_searches.retain(|r| *r != q);
+                    self.s.recent_searches.insert(0, q.clone());
+                }
+                self.search_menu = false;
+                self.search_pick = None;
                 if self.folder.is_unified() {
                     // from the combined inbox: search every account
                     self.search = q.clone();
@@ -1640,7 +1714,7 @@ impl App {
                     self.learn_contacts(&info.email);
                 } else if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("www.") {
                     let u = if url.starts_with("www.") { format!("https://{url}") } else { url };
-                    let _ = open::that_detached(u);
+                    crate::sys::launch(u);
                 }
             }
             Act::Download { msg, att, open } => {
@@ -1652,6 +1726,29 @@ impl App {
                     self.hub.send_now(Ev::Bytes { acct: self.me(), key: String::new(), res: Ok(d), purpose });
                 } else {
                     self.fetch_bytes(&msg, &at.id, String::new(), purpose);
+                }
+            }
+            Act::DownloadAll(msg) => {
+                let Some(a) = self.acct() else { return };
+                let Some(m) = a.threads.values().flat_map(|t| t.messages.iter()).find(|m| m.id == msg).cloned() else { return };
+                let atts: Vec<Attachment> = m.attachments.iter().filter(|a| !a.inline).cloned().collect();
+                // names picked up front: two files called image.png mustn't land on one path
+                let mut taken: Vec<std::path::PathBuf> = vec![];
+                self.saving_all = (self.saving_all.0 + atts.len(), atts.len(), None);
+                for at in atts {
+                    let mut p = crate::sys::download_path(&at.filename);
+                    let mut k = 1;
+                    while taken.contains(&p) {
+                        let (stem, ext) = at.filename.rsplit_once('.').map_or((at.filename.clone(), String::new()), |(s, e)| (s.to_string(), format!(".{e}")));
+                        p = crate::sys::download_path(&format!("{stem} ({k}){ext}"));
+                        k += 1;
+                    }
+                    taken.push(p.clone());
+                    let purpose = Purpose::SaveSome(p);
+                    match at.data {
+                        Some(d) => self.hub.send_now(Ev::Bytes { acct: self.me(), key: String::new(), res: Ok(d), purpose }),
+                        None => self.fetch_bytes(&msg, &at.id, String::new(), purpose),
+                    }
                 }
             }
             Act::ShowOriginal(msg) => {
@@ -1715,6 +1812,69 @@ impl App {
             Act::ComposeNew => self.new_message(),
             Act::AllowImages(msg) => {
                 self.allow_images.insert(msg);
+            }
+            Act::Toast(t) => {
+                self.toast(t, None);
+            }
+            Act::EditLabel { id, name, color, show } => {
+                let demo = self.demo;
+                let Some(a) = self.accts.get_mut(self.cur) else { return };
+                let Some(l) = a.labels.iter_mut().find(|l| l.id == id) else { return };
+                let old = l.name.clone();
+                let mut body = serde_json::Map::new();
+                if let Some(n) = &name {
+                    l.name = n.clone();
+                    body.insert("name".into(), n.clone().into());
+                }
+                if let Some((bg, fg)) = &color {
+                    l.color = Some((bg.clone(), fg.clone()));
+                    body.insert("color".into(), serde_json::json!({ "backgroundColor": bg, "textColor": fg }));
+                }
+                if let Some(v) = &show {
+                    l.list_visibility = v.clone();
+                    body.insert("labelListVisibility".into(), v.clone().into());
+                }
+                // sublabels are named after their parent ("Work/Clients"): they follow it
+                let mut kids = vec![];
+                if let Some(n) = &name {
+                    let pre = format!("{old}/");
+                    for k in a.labels.iter_mut().filter(|k| k.name.starts_with(&pre)) {
+                        k.name = format!("{n}/{}", &k.name[pre.len()..]);
+                        kids.push((k.id.clone(), k.name.clone()));
+                    }
+                }
+                if demo {
+                    return;
+                }
+                let Some(api) = a.api.clone() else { return };
+                let email = a.info.email.clone();
+                self.hub.run(move || {
+                    let mut res = api.update_label(&id, &serde_json::Value::Object(body));
+                    for (k, n) in kids {
+                        if res.is_ok() {
+                            res = api.update_label(&k, &serde_json::json!({ "name": n }));
+                        }
+                    }
+                    Ev::Done { acct: email, what: "change the label".into(), res }
+                });
+            }
+            Act::DeleteLabel(id) => {
+                let demo = self.demo;
+                if self.folder == Folder::Label(id.clone()) {
+                    self.act(Act::Go(crate::mail::HOME));
+                }
+                let Some(a) = self.accts.get_mut(self.cur) else { return };
+                let name = a.labels.iter().find(|l| l.id == id).map(|l| l.name.clone()).unwrap_or_default();
+                a.labels.retain(|l| l.id != id);
+                for t in a.lists.values_mut().flat_map(|l| l.threads.iter_mut()) {
+                    t.remove_label(&id);
+                }
+                let email = a.info.email.clone();
+                let api = a.api.clone();
+                self.toast(format!("Label \"{name}\" deleted."), None);
+                if let (false, Some(api)) = (demo, api) {
+                    self.hub.run(move || Ev::Done { acct: email, what: "delete the label".into(), res: api.delete_label(&id) });
+                }
             }
         }
     }
@@ -1872,6 +2032,21 @@ impl App {
         let t = now(&ctx);
         let events = ctx.input(|i| i.events.clone());
         for e in events {
+            // the mouse's back and forward buttons, as in a browser
+            if let egui::Event::PointerButton { button, pressed: true, .. } = &e {
+                match button {
+                    egui::PointerButton::Extra1 => self.go_back(),
+                    egui::PointerButton::Extra2 => {
+                        if let Some(id) = self.last_closed.clone().filter(|_| self.open.is_none() && self.page == Page::Mail) {
+                            if self.thread_ids_in_view().contains(&id) {
+                                self.acts.push(Act::Open(id));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             let egui::Event::Key { key, pressed: true, modifiers, .. } = e else {
                 if let egui::Event::Text(s) = &e {
                     match s.as_str() {
@@ -1888,6 +2063,8 @@ impl App {
                             self.acts.push(Act::Modify { ids, add: vec![SPAM.into()], remove: vec![INBOX.into()], toast: Some("Reported as spam.".into()), drop: true, undo: true });
                         }
                         "?" => self.popup = Some(Popup::Help),
+                        ";" if self.open.is_some() => self.expand_all(true),
+                        ":" if self.open.is_some() => self.expand_all(false),
                         "/" => self.focus_search = true,
                         _ => {}
                     }
@@ -1929,8 +2106,16 @@ impl App {
                         self.acts.push(Act::Switch(n));
                     }
                 }
-                if key == Key::R {
-                    self.acts.push(Act::Refresh);
+                match key {
+                    Key::R => self.acts.push(Act::Refresh),
+                    Key::N => self.acts.push(Act::ComposeNew),
+                    // outside a text box Ctrl+Z takes back the last archive, delete, move…
+                    Key::Z => {
+                        if let Some(t) = self.toasts.iter().rev().find(|t| t.undo.is_some()) {
+                            self.acts.push(Act::Undo(t.id));
+                        }
+                    }
+                    _ => {}
                 }
                 continue;
             }
@@ -1969,8 +2154,19 @@ impl App {
                         self.show_cursor = true;
                     }
                 }
-                Key::N | Key::P if self.open.is_some() => {
-                    // next/previous message inside the conversation: not tracked separately
+                // next / previous message inside the conversation: opened and scrolled to
+                Key::N | Key::P if self.open.is_some() && !modifiers.shift => {
+                    let msgs: Vec<String> = self.acct().and_then(|a| self.open.as_ref().and_then(|o| a.threads.get(o))).map(|t| t.messages.iter().map(|m| m.id.clone()).collect()).unwrap_or_default();
+                    if !msgs.is_empty() {
+                        let last = msgs.len() - 1;
+                        let at = self.msg_focus.unwrap_or(last);
+                        let to = if key == Key::N { (at + 1).min(last) } else { at.saturating_sub(1) };
+                        let to = if self.msg_focus.is_none() && key == Key::N { last } else { to };
+                        self.msg_focus = Some(to);
+                        self.show_all_msgs = true;
+                        self.expanded.insert(msgs[to].clone());
+                        self.scroll_to_msg = Some(msgs[to].clone());
+                    }
                 }
                 Key::O | Key::Enter if self.open.is_none() => {
                     if let Some(id) = self.cursor.and_then(|c| self.list().and_then(|l| l.threads.get(c)).map(|t| t.id.clone())) {
@@ -2063,6 +2259,30 @@ impl App {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// The mouse's back button: out of the conversation, Settings or the search.
+    fn go_back(&mut self) {
+        if self.open.is_some() {
+            self.acts.push(Act::CloseThread);
+        } else if self.page == Page::Settings {
+            self.page = Page::Mail;
+        } else if self.folder.searched().is_some() {
+            self.search.clear();
+            self.acts.push(Act::Go(if self.folder.is_unified() { Folder::Unified(String::new()) } else { crate::mail::HOME }));
+        }
+    }
+
+    /// Opens (or folds) every message of the open conversation; the newest stays open.
+    pub fn expand_all(&mut self, open: bool) {
+        let msgs: Vec<String> = self.acct().and_then(|a| self.open.as_ref().and_then(|o| a.threads.get(o))).map(|t| t.messages.iter().map(|m| m.id.clone()).collect()).unwrap_or_default();
+        if open {
+            self.expanded.extend(msgs);
+            self.show_all_msgs = true;
+        } else {
+            self.expanded.retain(|id| msgs.last() == Some(id));
+            self.show_all_msgs = false;
         }
     }
 
@@ -2187,6 +2407,7 @@ impl crate::backend::App for App {
                 self.dropped_and_pasted();
             }
             self.main_ui(ui);
+            self.drag_ghost(&ctx);
         }
         self.toasts_ui(&ctx);
         self.popup_ui(&ctx);

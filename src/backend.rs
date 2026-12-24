@@ -50,15 +50,21 @@ struct Runner<A: App, F: FnOnce(&egui::Context) -> A> {
 /// an unfocused window. Steps: `c:x,y` click, `r:x,y` right click, `m:x,y` move, `w:dy` wheel
 /// (points), `d:x,y` / `u:x,y` press / let go (for drags), `k:Key` or `k:ctrl+Key` key press, `t:text` typing, `q` quit. Every step is
 /// written to `GM_SCRIPT_LOG` (if set) with the time it ran, to line screenshots up with.
-struct Script {
+/// Also `s:name` (the window-less test in shots.rs saves a picture), `b:back` / `b:forward`
+/// (the mouse's side buttons), `k:shift+Key`.
+pub struct Script {
     start: Instant,
     steps: std::collections::VecDeque<(f64, String)>,
     release: Option<(egui::Pos2, egui::PointerButton)>,
     log: Option<std::path::PathBuf>,
+    /// a picture asked for by `s:name`
+    pub shot: Option<String>,
+    /// `q` was reached
+    pub quit: bool,
 }
 
 impl Script {
-    fn from_env() -> Option<Script> {
+    pub fn from_env() -> Option<Script> {
         let v = std::env::var("GM_SCRIPT").ok()?;
         let steps = v
             .split(';')
@@ -67,15 +73,15 @@ impl Script {
                 Some((t.trim().parse::<f64>().ok()?, step.to_string()))
             })
             .collect();
-        Some(Script { start: Instant::now(), steps, release: None, log: std::env::var_os("GM_SCRIPT_LOG").map(Into::into) })
+        Some(Script { start: Instant::now(), steps, release: None, log: std::env::var_os("GM_SCRIPT_LOG").map(Into::into), shot: None, quit: false })
     }
 
-    fn pending(&self) -> bool {
+    pub fn pending(&self) -> bool {
         !self.steps.is_empty() || self.release.is_some()
     }
 
     /// Adds this frame's scripted events; true while more are to come.
-    fn feed(&mut self, ev: &mut Vec<egui::Event>) -> bool {
+    pub fn feed(&mut self, ev: &mut Vec<egui::Event>) -> bool {
         use egui::{Event, Modifiers, PointerButton, pos2};
         if let Some((p, b)) = self.release.take() {
             ev.push(Event::PointerButton { pos: p, button: b, pressed: false, modifiers: Modifiers::NONE });
@@ -119,9 +125,10 @@ impl Script {
                         modifiers: Modifiers::NONE,
                     }),
                     "k" => {
-                        let (mods, name) = match arg.strip_prefix("ctrl+") {
-                            Some(n) => (Modifiers::CTRL, n),
-                            None => (Modifiers::NONE, arg),
+                        let (mods, name) = match (arg.strip_prefix("ctrl+"), arg.strip_prefix("shift+")) {
+                            (Some(n), _) => (Modifiers::CTRL, n),
+                            (_, Some(n)) => (Modifiers::SHIFT, n),
+                            _ => (Modifiers::NONE, arg),
                         };
                         if let Some(key) = egui::Key::from_name(name) {
                             for pressed in [true, false] {
@@ -130,7 +137,14 @@ impl Script {
                         }
                     }
                     "t" => ev.push(Event::Text(arg.to_string())),
-                    "q" => std::process::exit(0),
+                    "s" => self.shot = Some(arg.to_string()),
+                    "b" => {
+                        let b = if arg == "forward" { PointerButton::Extra2 } else { PointerButton::Extra1 };
+                        for pressed in [true, false] {
+                            ev.push(Event::PointerButton { pos: egui::Pos2::ZERO, button: b, pressed, modifiers: Modifiers::NONE });
+                        }
+                    }
+                    "q" => self.quit = true,
                     _ => {}
                 }
             }
@@ -176,6 +190,9 @@ impl<A: App, F: FnOnce(&egui::Context) -> A> Runner<A, F> {
         egui_winit::update_viewport_info(&mut gfx.info, &self.ctx, &window, false);
         let mut raw = gfx.state.take_egui_input(&window);
         if let Some(s) = self.script.as_mut() {
+            if s.quit {
+                std::process::exit(0);
+            }
             if s.feed(&mut raw.events) {
                 // keep frames coming so later steps run on time
                 self.next_repaint = Some(Instant::now() + Duration::from_millis(50));

@@ -278,6 +278,8 @@ pub fn message(v: &Value) -> Message {
         // prefer the web link, else mailto
         let links: Vec<&str> = unsub.split(',').map(|s| s.trim().trim_start_matches('<').trim_end_matches('>')).collect();
         m.unsubscribe = links.iter().find(|l| l.starts_with("http")).or(links.first()).map(|s| s.to_string());
+        m.unsub_mailto = links.iter().find(|l| l.to_ascii_lowercase().starts_with("mailto:")).map(|s| s.to_string());
+        m.one_click = links.iter().any(|l| l.starts_with("https://")) && header(&h, "List-Unsubscribe-Post").to_ascii_lowercase().contains("one-click");
     }
     let ret = header(&h, "Return-Path");
     if let Some(dom) = ret.trim_matches(|c| c == '<' || c == '>').split('@').nth(1) {

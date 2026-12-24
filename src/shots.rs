@@ -129,3 +129,69 @@ fn draw_mails() {
         }
     });
 }
+
+/// The whole app with its demo mail, without a window: runs `GM_SCRIPT` (see backend.rs; `s:name`
+/// saves `<GM_UI_SHOTS>/name.png`) at `UI_TEST_SIZE` (1400,880). Settings and caches go to a
+/// scratch folder inside `GM_UI_SHOTS`, so the real ones are never touched.
+/// `GM_UI_SHOTS=<folder> GM_SCRIPT="1:s:list;2:c:300,200;3:s:open;4:q" build.ps1 "test -- --ignored ui_shots" -Debug`
+#[test]
+#[ignore]
+fn ui_shots() {
+    use crate::backend::App as _;
+    let Ok(dir) = std::env::var("GM_UI_SHOTS") else { return };
+    let dir = std::path::PathBuf::from(dir);
+    // every run starts fresh: no recovered drafts or recent searches from the last one
+    let _ = std::fs::remove_dir_all(dir.join("appdata"));
+    let _ = std::fs::remove_dir_all(dir.join("local"));
+    let _ = std::fs::remove_dir_all(dir.join("home"));
+    // SAFETY: set before anything else in this test process reads them
+    unsafe {
+        std::env::set_var("APPDATA", dir.join("appdata"));
+        std::env::set_var("LOCALAPPDATA", dir.join("local"));
+        // "Downloads" lands in <dir>/home/Downloads, not the real one
+        std::env::set_var("USERPROFILE", dir.join("home"));
+        std::env::set_var("GM_DEMO", "1");
+    }
+    let size = std::env::var("UI_TEST_SIZE").ok().and_then(|v| {
+        let mut it = v.split(',').filter_map(|n| n.trim().parse::<f32>().ok());
+        Some((it.next()?, it.next()?))
+    });
+    let (w, h) = size.unwrap_or((1400.0, 880.0));
+    let ctx = egui::Context::default();
+    ctx.all_styles_mut(|s| s.animation_time = crate::anim::DUR);
+    crate::motion::init();
+    ctx.tessellation_options_mut(|o| o.prerasterized_discs = false);
+    let mut app = crate::app::App::new(&ctx);
+    let mut script = crate::backend::Script::from_env().expect("GM_SCRIPT");
+    let mut tex = crate::raster::Textures::default();
+    let start = std::time::Instant::now();
+    while !script.quit && start.elapsed().as_secs() < 300 {
+        let mut raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h))), time: Some(start.elapsed().as_secs_f64()), focused: true, ..Default::default() };
+        script.feed(&mut raw.events);
+        let mut out = ctx.run_ui(raw, |ui| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+            crate::press::end_frame(ui.ctx());
+            crate::motion::end_frame(ui.ctx());
+        });
+        for (id, d) in &out.textures_delta.set {
+            d.iter().for_each(|d| tex.set(*id, d));
+        }
+        if let Some(name) = script.shot.take() {
+            let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+            let (wi, hi) = ((w * out.pixels_per_point) as usize, (h * out.pixels_per_point) as usize);
+            let mut buf = vec![0u32; wi * hi];
+            crate::raster::paint_frame(&mut buf, wi, hi, 0, &tex, &prims, out.pixels_per_point);
+            let img = image::RgbImage::from_fn(wi as u32, hi as u32, |x, y| {
+                let p = buf[y as usize * wi + x as usize];
+                image::Rgb([(p >> 16) as u8, (p >> 8) as u8, p as u8])
+            });
+            img.save(dir.join(format!("{name}.png"))).unwrap();
+        }
+        for id in &out.textures_delta.free {
+            tex.free(*id);
+        }
+        out.textures_delta.clear();
+        std::thread::sleep(std::time::Duration::from_millis(16));
+    }
+}

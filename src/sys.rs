@@ -91,9 +91,25 @@ pub fn download_path(name: &str) -> PathBuf {
     dir.join(name)
 }
 
+/// True in the window-less UI test (`shots::ui_shots`): nothing may open on the desktop then.
+fn headless() -> bool {
+    std::env::var_os("GM_UI_SHOTS").is_some()
+}
+
 /// Shows a saved file in Explorer.
 pub fn reveal(path: &std::path::Path) {
+    if headless() {
+        return;
+    }
     let _ = std::process::Command::new("explorer.exe").arg(format!("/select,{}", path.display())).spawn();
+}
+
+/// Opens a link or file with its default app (browser, viewer).
+pub fn launch(target: impl AsRef<std::ffi::OsStr>) {
+    if headless() {
+        return;
+    }
+    let _ = open::that_detached(target);
 }
 
 fn hwnd_file() -> PathBuf {

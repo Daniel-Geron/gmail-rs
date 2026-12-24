@@ -162,6 +162,10 @@ pub struct Settings {
     pub inbox_chip: bool,
     /// Gmail's yellow importance tags before the senders (off by default).
     pub importance_markers: bool,
+    /// Red lines under misspelled words while writing (Windows' spell checker).
+    pub spellcheck: bool,
+    /// Searches made lately, newest first, for the list under the search box.
+    pub recent_searches: Vec<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug, Default)]
@@ -199,6 +203,8 @@ impl Default for Settings {
             show_snippets: true,
             inbox_chip: false,
             importance_markers: false,
+            spellcheck: true,
+            recent_searches: vec![],
         }
     }
 }

@@ -144,7 +144,7 @@ impl App {
                 if api_off {
                     if ui.button("Enable the Gmail API").clicked() {
                         if let Some(c) = &self.client {
-                            let _ = open::that_detached(crate::api::enable_url(c));
+                            crate::sys::launch(crate::api::enable_url(c));
                         }
                     }
                     if ui.button("Try again").clicked() {
@@ -219,14 +219,52 @@ impl App {
                 self.acts.push(Act::Search(q));
             }
             let tw = child.available_width() - 48.0;
+            // the list under the box: ↓ ↑ pick a row (taken before the box sees them), Enter searches it
+            let items = if focused || self.search_menu { self.search_items() } else { vec![] };
+            let mut picked: Option<String> = None;
+            if focused && !items.is_empty() {
+                use egui::{Key, Modifiers};
+                let n = items.len();
+                child.input_mut(|i| {
+                    if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
+                        self.search_pick = Some(self.search_pick.map_or(0, |p| (p + 1).min(n - 1)));
+                    }
+                    if i.consume_key(Modifiers::NONE, Key::ArrowUp) {
+                        self.search_pick = self.search_pick.and_then(|p| p.checked_sub(1));
+                    }
+                    if let Some(p) = self.search_pick.filter(|p| *p < n) {
+                        if i.consume_key(Modifiers::NONE, Key::Enter) {
+                            picked = Some(items[p].3.clone());
+                        }
+                    }
+                });
+            }
             let te = crate::bidi::text_edit(&mut child, &mut self.search, font(16.0), false, "search", |t| t.id(id).frame(egui::Frame::NONE).hint_text(if self.folder.is_unified() { "Search mail in all accounts" } else { "Search mail" }).desired_width(tw).margin(Margin::symmetric(4, 6)));
             if self.focus_search {
                 self.focus_search = false;
                 te.request_focus();
             }
+            if te.changed() {
+                self.search_pick = None;
+            }
             if te.lost_focus() && child.input(|i| i.key_pressed(egui::Key::Enter)) {
                 let q = self.search.clone();
                 self.acts.push(Act::Search(q));
+            }
+            // shown while the box has focus, and while a click on the list is under way
+            let over = self.search_menu_rect.is_some_and(|r| child.input(|i| i.pointer.hover_pos().is_some_and(|p| r.contains(p)) && (i.pointer.any_down() || i.pointer.any_released())));
+            self.search_menu = (focused || te.has_focus() || over && self.search_menu) && !items.is_empty();
+            if self.search_menu {
+                if let Some(q) = self.search_menu_ui(ui.ctx(), sr, &items) {
+                    picked = Some(q);
+                }
+            } else {
+                self.search_menu_rect = None;
+            }
+            if let Some(q) = picked {
+                self.search = q.clone();
+                self.acts.push(Act::Search(q));
+                ui.memory_mut(|m| m.surrender_focus(id));
             }
             if !self.search.is_empty() && self.folder.searched().is_some() {
                 if icon_btn(&mut child, icon::CLOSE, "Clear search", 12.0, pal.dim).clicked() {
@@ -319,6 +357,108 @@ impl App {
                 }
             });
         });
+    }
+
+    /// Rows for the list under the search box: (0 = recent search / 1 = person, text, address,
+    /// what to search for).
+    fn search_items(&self) -> Vec<(u8, String, String, String)> {
+        let q = self.search.trim().to_lowercase();
+        let mut out = vec![];
+        let max_recent = if q.is_empty() { 8 } else { 3 };
+        for r in &self.s.recent_searches {
+            let low = r.to_lowercase();
+            if (q.is_empty() || low.contains(&q) && low != q) && out.len() < max_recent {
+                out.push((0, r.clone(), String::new(), r.clone()));
+            }
+        }
+        // people whose mail you have, by name or address (every account's in the combined inbox)
+        if q.chars().count() >= 2 && !q.contains(':') {
+            let mut people: Vec<(u8, &Address)> = vec![];
+            for (i, a) in self.accts.iter().enumerate() {
+                if i != self.cur && !self.folder.is_unified() {
+                    continue;
+                }
+                for c in &a.contacts {
+                    let (n, e) = (c.name.to_lowercase(), c.email.to_lowercase());
+                    if !(n.contains(&q) || e.contains(&q)) || people.iter().any(|p| p.1.email.eq_ignore_ascii_case(&c.email)) {
+                        continue;
+                    }
+                    let starts = e.starts_with(&q) || n.split_whitespace().any(|w| w.starts_with(&q));
+                    people.push((u8::from(!starts), c));
+                }
+            }
+            people.sort_by_key(|p| p.0);
+            for (_, c) in people.into_iter().take(5) {
+                let name = if c.name.is_empty() { c.email.clone() } else { c.name.clone() };
+                out.push((1, name, c.email.clone(), format!("from:{}", c.email)));
+            }
+        }
+        out
+    }
+
+    /// The list under the search box; returns what was clicked.
+    fn search_menu_ui(&mut self, ctx: &egui::Context, sr: egui::Rect, items: &[(u8, String, String, String)]) -> Option<String> {
+        let pal = self.pal;
+        let mut picked = None;
+        let mut forget: Option<String> = None;
+        let resp = egui::Area::new(Id::new("search_menu")).fixed_pos(sr.left_bottom() + vec2(0.0, 4.0)).order(egui::Order::Foreground).show(ctx, |ui| {
+            Frame::new().fill(pal.search_focus).corner_radius(16.0).shadow(egui::epaint::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(70) }).inner_margin(Margin::symmetric(0, 8)).show(ui, |ui| {
+                ui.set_width(sr.width());
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let mut was = None;
+                for (k, (kind, text, sub, query)) in items.iter().enumerate() {
+                    if was == Some(0) && *kind == 1 {
+                        hline(ui, pal.line);
+                    }
+                    was = Some(*kind);
+                    let (r, resp) = ui.allocate_exact_size(vec2(sr.width(), if *kind == 1 { 44.0 } else { 36.0 }), Sense::click());
+                    let on = resp.hovered() || self.search_pick == Some(k);
+                    if on {
+                        ui.painter().rect_filled(r, 0.0, pal.hover);
+                    }
+                    let ic = if *kind == 0 { icon::CLOCK } else { icon::PERSON };
+                    crate::bidi::text(ui.painter(), egui::pos2(r.left() + 28.0, r.center().y), Align2::CENTER_CENTER, ic, icon_font(15.0), pal.dim);
+                    let tw = r.width() - 100.0;
+                    if *kind == 0 {
+                        let g = crate::bidi::truncated(ui.painter(), text, font(14.0), pal.text, tw);
+                        ui.painter().galley(egui::pos2(r.left() + 56.0, r.center().y - g.size().y / 2.0), g, pal.text);
+                    } else {
+                        let g = crate::bidi::truncated(ui.painter(), text, bold(14.0), pal.text, tw);
+                        ui.painter().galley(egui::pos2(r.left() + 56.0, r.center().y - g.size().y - 1.0), g, pal.text);
+                        let g = crate::bidi::truncated(ui.painter(), sub, font(12.0), pal.dim, tw);
+                        ui.painter().galley(egui::pos2(r.left() + 56.0, r.center().y + 1.0), g, pal.dim);
+                    }
+                    // a recent search can be taken off the list
+                    let mut x_hit = false;
+                    if *kind == 0 && on {
+                        let xr = egui::Rect::from_center_size(egui::pos2(r.right() - 26.0, r.center().y), vec2(28.0, 28.0));
+                        let over = ui.input(|i| i.pointer.hover_pos().is_some_and(|p| xr.contains(p)));
+                        if over {
+                            ui.painter().circle_filled(xr.center(), 13.0, pal.line);
+                        }
+                        crate::bidi::text(ui.painter(), xr.center(), Align2::CENTER_CENTER, icon::CLOSE, icon_font(9.0), pal.dim);
+                        x_hit = over;
+                    }
+                    let resp = if x_hit { resp.tip("Remove from recent searches") } else { resp };
+                    if resp.clicked() {
+                        if x_hit {
+                            forget = Some(query.clone());
+                        } else {
+                            picked = Some(query.clone());
+                        }
+                    }
+                }
+            });
+        });
+        self.search_menu_rect = Some(resp.response.rect);
+        if let Some(f) = forget {
+            self.s.recent_searches.retain(|r| *r != f);
+            if !self.demo {
+                self.s.save();
+            }
+            ctx.memory_mut(|m| m.request_focus(Id::new("search_box")));
+        }
+        picked
     }
 
     fn account_menu_ui(&mut self, ctx: &egui::Context) {
@@ -494,7 +634,7 @@ impl App {
         let mut y = -24.0;
         for (id, text, undo, view, until) in toasts.into_iter().rev() {
             let left = until - t;
-            egui::Area::new(Id::new(("toast", id))).anchor(Align2::LEFT_BOTTOM, vec2(24.0, y)).order(egui::Order::Tooltip).show(ctx, |ui| {
+            let shown = egui::Area::new(Id::new(("toast", id))).anchor(Align2::LEFT_BOTTOM, vec2(24.0, y)).order(egui::Order::Tooltip).show(ctx, |ui| {
                 Frame::new().fill(if pal.dark { hex(0xe3e3e3) } else { hex(0x1f1f1f) }).corner_radius(8.0).inner_margin(Margin { left: 16, right: 8, top: 6, bottom: 6 }).show(ui, |ui| {
                     ui.set_min_width(280.0);
                     ui.horizontal(|ui| {
@@ -525,6 +665,13 @@ impl App {
                     });
                 });
             });
+            // under the pointer it waits, so there's time to read it and press Undo (a message
+            // waiting to be sent still goes at its time)
+            if shown.response.contains_pointer() && !self.sends.iter().any(|p| p.toast == id) {
+                if let Some(x) = self.toasts.iter_mut().find(|x| x.id == id) {
+                    x.until = x.until.max(t + 2.0);
+                }
+            }
             y -= 56.0;
         }
     }
@@ -669,13 +816,87 @@ impl App {
                     keep = false;
                 }
             }
+            Popup::EditLabel { id, name } => {
+                ui.set_width(380.0);
+                ui.label(RichText::new("Edit label").font(font(20.0)).color(pal.text));
+                ui.add_space(12.0);
+                ui.label(RichText::new("Label name:").color(pal.dim));
+                let r = crate::bidi::text_edit(ui, name, font(14.0), false, "edit_label", |t| t.desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6)));
+                if !r.has_focus() && !r.lost_focus() {
+                    r.request_focus();
+                }
+                ui.label(RichText::new("Use / to nest it under another label (Projects/Website). Its sublabels move with it.").size(12.0).color(pal.faint));
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if (pill(ui, "Save", None, pal.accent, pal.accent_text).clicked() || enter) && !name.trim().is_empty() {
+                            self.acts.push(Act::EditLabel { id: id.clone(), name: Some(name.trim().trim_matches('/').to_string()), color: None, show: None });
+                            keep = false;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            keep = false;
+                        }
+                    });
+                });
+            }
+            Popup::Unsubscribe { who, acct, http, mailto, one_click } => {
+                ui.set_width(420.0);
+                ui.label(crate::bidi::wt(ui, RichText::new(format!("Unsubscribe from {who}?")).font(font(20.0)).color(pal.text)));
+                ui.add_space(10.0);
+                // how it'll be done: a request in the background, a mail, or their web page
+                let (how, ok) = if *one_click && http.is_some() {
+                    (format!("gmail-rs will ask {who} to stop sending you mail. It can take a few days."), "Unsubscribe")
+                } else if mailto.is_some() {
+                    (format!("gmail-rs will send {who} an unsubscribe mail from {acct}. You'll have a few seconds to undo it."), "Unsubscribe")
+                } else {
+                    (format!("{who} needs you to finish on their website. It opens in your browser."), "Go to website")
+                };
+                ui.label(crate::bidi::wt(ui, RichText::new(how).color(pal.dim)));
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if pill(ui, ok, None, pal.accent, pal.accent_text).clicked() {
+                            keep = false;
+                            if let (true, Some(url)) = (*one_click, http.clone()) {
+                                let (who, url2) = (who.clone(), url.clone());
+                                if self.demo {
+                                    self.hub.send_now(crate::mail::Ev::Unsubscribed { who, url, ok: true });
+                                } else {
+                                    self.hub.run(move || {
+                                        let r = crate::auth::agent().post(&url2).header("Content-Type", "application/x-www-form-urlencoded").send("List-Unsubscribe=One-Click");
+                                        let ok = r.is_ok_and(|r| r.status().is_success());
+                                        crate::mail::Ev::Unsubscribed { who, url: url2, ok }
+                                    });
+                                }
+                            } else if let Some(m) = mailto.clone() {
+                                let info = self.accts.iter().find(|a| a.info.email == *acct).map(|a| a.info.clone()).unwrap_or_default();
+                                let mut c = crate::compose::Compose::mailto(self.next_id, &info, m.trim_start_matches("mailto:").trim_start_matches("MAILTO:"));
+                                self.next_id += 1;
+                                if c.subject.trim().is_empty() {
+                                    c.subject = "Unsubscribe".into();
+                                }
+                                if c.body.trim().is_empty() {
+                                    c.body = "Unsubscribe".into();
+                                }
+                                self.send(c);
+                            } else if let Some(u) = http.clone() {
+                                crate::sys::launch(u);
+                            }
+                        }
+                        if ui.button("Cancel").clicked() {
+                            keep = false;
+                        }
+                    });
+                });
+            }
             Popup::Help => {
                 ui.set_width(560.0);
                 ui.label(RichText::new("Keyboard shortcuts").font(font(20.0)).color(pal.text));
                 ui.add_space(8.0);
                 egui::Grid::new("keys").num_columns(4).spacing(vec2(16.0, 6.0)).show(ui, |ui| {
                     let rows = [
-                        ("c", "Compose"),
+                        ("c or Ctrl+N", "Compose"),
                         ("/", "Search"),
                         ("↓ ↑ or j / k", "Older / newer"),
                         ("o or Enter", "Open"),
@@ -689,9 +910,12 @@ impl App {
                         ("Shift+click", "Select a range"),
                         ("Shift+i / u", "Mark read / unread"),
                         ("r / a / f", "Reply / all / forward"),
+                        ("n / p", "Next / previous message"),
+                        ("; / :", "Expand / collapse all"),
                         ("l / v", "Label / move"),
                         ("+ / -", "Important / not"),
-                        ("z", "Undo"),
+                        ("z or Ctrl+Z", "Undo"),
+                        ("Mouse back / forward", "Back to list / reopen"),
                         ("g then i/s/t/d/a", "Go to folder"),
                         ("g then u", "All inboxes"),
                         ("Ctrl+1…9", "Switch account"),

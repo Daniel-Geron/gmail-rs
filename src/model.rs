@@ -213,6 +213,9 @@ pub struct Message {
     pub text: Option<String>,
     pub attachments: Vec<Attachment>,
     pub unsubscribe: Option<String>,
+    /// List-Unsubscribe's mail address, and whether its web link takes a one-click POST (RFC 8058)
+    pub unsub_mailto: Option<String>,
+    pub one_click: bool,
     pub mailed_by: String,
 }
 

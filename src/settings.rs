@@ -162,6 +162,17 @@ impl App {
             });
         });
         self.s.undo_send = undo;
+        let mut spell = self.s.spellcheck;
+        let (dim, red) = (self.pal.dim, self.pal.red);
+        self.row(ui, "Spelling:", |ui| {
+            ui.radio_value(&mut spell, true, "Underline misspelled words while writing");
+            ui.radio_value(&mut spell, false, "Off");
+            ui.label(RichText::new("Uses Windows' spell checker (English, and Hebrew if Windows has it). Right-click a word for suggestions. Words you add go to Windows' dictionary, which Edge and Word use too.").color(dim).size(12.0));
+            if spell && !crate::spell::available() {
+                ui.label(RichText::new("Windows has no spell checker for English or Hebrew here. Add one in Settings > Time & language > Language & region > (language) > Language options > Spell checking.").color(red).size(12.0));
+            }
+        });
+        self.s.spellcheck = spell;
         let mut images = self.s.images;
         self.row(ui, "Images:", |ui| {
             ui.radio_value(&mut images, true, "Always display external images");

@@ -192,6 +192,10 @@ pub fn toast_note(n: &Note, sound: &str, key: &str) -> windows::core::Result<()>
         x += &format!(r#"<image placement="appLogoOverride" hint-crop="circle" src="{}"/>"#, esc(&p));
     }
     x += "</binding></visual><actions>";
+    // a sign-in or verification code: one click puts it on the clipboard
+    if let Some(code) = crate::codes::find(&n.subject, &n.snippet) {
+        x += &format!(r#"<action activationType="protocol" arguments="{}" content="Copy {}"/>"#, esc(&format!("gmailrs:copy?c={}&k={key}", auth::enc(&code))), esc(&code));
+    }
     x += &format!(r#"<action activationType="protocol" arguments="{}" content="Archive"/>"#, esc(&link("archive", &n.account, &n.thread, key)));
     x += &format!(r#"<action activationType="protocol" arguments="{}" content="Mark as read"/>"#, esc(&link("read", &n.account, &n.thread, key)));
     x += "</actions>";
@@ -720,6 +724,14 @@ pub fn handle_link(link: &str) -> bool {
             let api = Api::new(client, refresh);
             let remove: &[&str] = if action == "archive" { &[INBOX, UNREAD] } else { &[UNREAD] };
             let _ = api.modify_threads(&[thread], &[], remove);
+            true
+        }
+        "copy" if key_ok => {
+            if let Some(code) = params.get("c").filter(|c| !c.is_empty() && c.len() <= 12) {
+                if let Ok(mut cb) = arboard::Clipboard::new() {
+                    let _ = cb.set_text(code.clone());
+                }
+            }
             true
         }
         "open" => {

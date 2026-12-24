@@ -722,7 +722,7 @@ pub fn rich_edit(
     let caret_stroke = ui.visuals().text_cursor.stroke;
     let sel_fill = ui.visuals().selection.bg_fill;
     let mut boxes: Vec<Vec<(f32, f32)>> = vec![];
-    let out = ui
+    let mut out = ui
         .scope(|ui| {
             if custom {
                 ui.visuals_mut().selection.bg_fill = Color32::TRANSPARENT;
@@ -737,6 +737,22 @@ pub fn rich_edit(
             cfg(te.id(id).font(font.clone()).layouter(&mut lay)).show(ui)
         })
         .inner;
+    // a right click puts the cursor where it is (unless it's on the selection, which stays for
+    // Copy and Cut): the spelling menu and Paste go by the cursor
+    if out.response.response.secondary_clicked() {
+        if let Some(p) = out.response.response.interact_pointer_pos() {
+            let idx = if custom { cursor_at(&out.galley, p - out.galley_pos) } else { out.galley.cursor_from_pos(p - out.galley_pos).index.0 };
+            let on_sel = out.state.cursor.char_range().is_some_and(|r| {
+                let [a, b] = r.sorted_cursors();
+                a.index.0 < b.index.0 && (a.index.0..=b.index.0).contains(&idx)
+            });
+            if !on_sel {
+                out.state.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(idx))));
+                out.state.clone().store(ui.ctx(), id);
+            }
+            ui.memory_mut(|m| m.request_focus(id));
+        }
+    }
     if !custom {
         return out.response.response;
     }

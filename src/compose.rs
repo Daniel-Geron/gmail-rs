@@ -744,6 +744,7 @@ impl App {
         let pal = self.pal;
         let t = now(&self.ctx);
         let popup = self.popup.is_some();
+        let spell_on = self.s.spellcheck;
         let alone = self.composes.iter().filter(|x| !x.closing && !x.minimized).count() == 1;
         let accts = &self.accts;
         let c = &mut self.composes[idx];
@@ -829,26 +830,46 @@ impl App {
             .show(ui, |ui| {
                 let w = ui.available_width();
                 let rich = &c.rich;
+                let sig_tail = if c.sig.is_empty() { String::new() } else { format!("-- \n{}", c.sig) };
+                let cursor = c.last_cursor;
                 let styles = |text: &str| -> Vec<egui::TextFormat> {
-                    if rich.is_plain() && rich.typing.is_none() {
-                        return vec![];
-                    }
-                    rich.mapped(&before, text, None)
-                        .iter()
-                        .map(|a| {
-                            let linked = a >> 5 != 0;
-                            let color = if linked { pal.link } else { pal.text };
-                            let line = |on: bool| if on { Stroke::new(1.0, color) } else { Stroke::NONE };
-                            egui::TextFormat {
-                                font_id: if a & BOLD != 0 { bold(14.0) } else { font(14.0) },
-                                color,
-                                italics: a & ITALIC != 0,
-                                underline: line(linked || a & UNDERLINE != 0),
-                                strikethrough: line(a & STRIKE != 0),
-                                ..Default::default()
+                    let mut v: Vec<egui::TextFormat> = if rich.is_plain() && rich.typing.is_none() {
+                        vec![]
+                    } else {
+                        rich.mapped(&before, text, None)
+                            .iter()
+                            .map(|a| {
+                                let linked = a >> 5 != 0;
+                                let color = if linked { pal.link } else { pal.text };
+                                let line = |on: bool| if on { Stroke::new(1.0, color) } else { Stroke::NONE };
+                                egui::TextFormat {
+                                    font_id: if a & BOLD != 0 { bold(14.0) } else { font(14.0) },
+                                    color,
+                                    italics: a & ITALIC != 0,
+                                    underline: line(linked || a & UNDERLINE != 0),
+                                    strikethrough: line(a & STRIKE != 0),
+                                    ..Default::default()
+                                }
+                            })
+                            .collect()
+                    };
+                    // misspelled words get a red line (not the signature, not the word being typed)
+                    if spell_on {
+                        let n = text.chars().count();
+                        let limit = if sig_tail.is_empty() { n } else { text.strip_suffix(sig_tail.as_str()).map_or(n, |s| s.chars().count()) };
+                        let bad = crate::spell::misspelled(text, limit, Some(cursor));
+                        if !bad.is_empty() {
+                            if v.len() != n {
+                                v = vec![egui::TextFormat { font_id: font(14.0), color: pal.text, ..Default::default() }; n];
                             }
-                        })
-                        .collect()
+                            for (a, b) in bad {
+                                for f in &mut v[a.min(n)..b.min(n)] {
+                                    f.underline = Stroke::new(1.5, pal.red);
+                                }
+                            }
+                        }
+                    }
+                    v
                 };
                 let rows = if c.inline { 5 } else { 12 };
                 let r = crate::bidi::rich_edit(ui, &mut c.body, font(14.0), true, &format!("body{}", c.id), &styles, |t| t.frame(egui::Frame::NONE).desired_width(w).desired_rows(rows).lock_focus(true));
@@ -888,6 +909,76 @@ impl App {
             c.rich.typing = None;
         }
         c.last_cursor = sel.1;
+        // right click: spelling suggestions for the word there, then cut / copy / paste
+        let mut edit: Option<((usize, usize), String)> = None;
+        let mut select_all = false;
+        r.context_menu(|ui| {
+            ui.set_min_width(200.0);
+            if spell_on {
+                if let Some((a, b, word)) = crate::spell::wrong_word_at(&c.body, sel.1) {
+                    let sugg = crate::spell::suggestions(&word);
+                    if sugg.is_empty() {
+                        ui.label(RichText::new("No spelling suggestions").color(pal.faint));
+                    }
+                    for s in sugg {
+                        if ui.button(crate::bidi::wt(ui, RichText::new(&s).font(bold(14.0)))).clicked() {
+                            edit = Some(((a, b), s));
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("Add to dictionary").clicked() {
+                        crate::spell::add(&word);
+                        ui.close();
+                    }
+                    if ui.button("Ignore").clicked() {
+                        crate::spell::ignore(&word);
+                        ui.close();
+                    }
+                    ui.separator();
+                }
+            }
+            let picked: String = c.body.chars().skip(sel.0).take(sel.1 - sel.0).collect();
+            let some = !picked.is_empty();
+            if ui.add_enabled(some, egui::Button::new("Cut").shortcut_text("Ctrl+X")).clicked() {
+                ui.ctx().copy_text(picked.clone());
+                edit = Some((sel, String::new()));
+            }
+            if ui.add_enabled(some, egui::Button::new("Copy").shortcut_text("Ctrl+C")).clicked() {
+                ui.ctx().copy_text(picked);
+                ui.close();
+            }
+            if ui.add(egui::Button::new("Paste").shortcut_text("Ctrl+V")).clicked() {
+                if let Some(t) = arboard::Clipboard::new().ok().and_then(|mut cb| cb.get_text().ok()) {
+                    edit = Some((sel, t.replace("\r\n", "\n")));
+                }
+                ui.close();
+            }
+            if ui.add(egui::Button::new("Select all").shortcut_text("Ctrl+A")).clicked() {
+                select_all = true;
+                ui.close();
+            }
+        });
+        if let Some(((a, b), with)) = edit {
+            let old = c.body.clone();
+            let byte = |k: usize| c.body.char_indices().nth(k).map_or(c.body.len(), |(i, _)| i);
+            let (ba, bb) = (byte(a), byte(b));
+            c.body.replace_range(ba..bb, &with);
+            let mut cur = a + with.chars().count();
+            if let Some(k) = c.rich.edited(&old, &mut c.body, Some(cur)) {
+                cur = k;
+            }
+            sel = (cur, cur);
+            select(&ctx, r.id, sel);
+            c.last_cursor = cur;
+            ctx.memory_mut(|m| m.request_focus(r.id));
+            changed = true;
+            ctx.request_repaint();
+        }
+        if select_all {
+            sel = (0, c.body.chars().count());
+            select(&ctx, r.id, sel);
+            ctx.memory_mut(|m| m.request_focus(r.id));
+        }
         if !c.files.is_empty() {
             ui.add_space(4.0);
             egui::ScrollArea::vertical().id_salt(("files", c.id)).max_height(116.0).auto_shrink([false, true]).show(ui, |ui| {

@@ -26,6 +26,11 @@ impl App {
         if self.folder.is_inbox() && self.tabs_on() && !narrow {
             self.tabs_ui(ui);
         }
+        if let Some(q) = self.folder.searched().map(String::from) {
+            if !narrow {
+                self.search_chips(ui, &q);
+            }
+        }
         // "All 50 conversations on this page are selected. Select all N"
         let ids = self.thread_ids_in_view();
         if !ids.is_empty() && ids.iter().all(|id| self.selected.contains(id)) && ids.len() > 1 && !self.folder.is_unified() {
@@ -141,6 +146,74 @@ impl App {
         });
     }
 
+    /// "Move 3 conversations" following the pointer while rows are dragged to the left column.
+    pub fn drag_ghost(&mut self, ctx: &egui::Context) {
+        let Some(ids) = &self.dragging else { return };
+        if !ctx.input(|i| i.pointer.any_down()) {
+            self.dragging = None; // let go somewhere else
+            return;
+        }
+        let Some(p) = ctx.input(|i| i.pointer.hover_pos()) else { return };
+        let pal = self.pal;
+        let n = ids.len();
+        let text = if n == 1 { "Move 1 conversation".to_string() } else { format!("Move {n} conversations") };
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::new("drag_ghost")));
+        let g = crate::bidi::no_wrap(&painter, text, bold(13.0), pal.accent_text);
+        let r = Rect::from_min_size(p + vec2(14.0, 10.0), vec2(g.size().x + 50.0, 34.0));
+        painter.rect_filled(r.translate(vec2(0.0, 2.0)).expand(1.0), CornerRadius::same(9), Color32::from_black_alpha(60));
+        painter.rect_filled(r, CornerRadius::same(8), pal.accent);
+        crate::bidi::text(&painter, pos2(r.left() + 18.0, r.center().y), Align2::CENTER_CENTER, icon::MAIL, icon_font(14.0), pal.accent_text);
+        painter.galley(pos2(r.left() + 36.0, r.center().y - g.size().y / 2.0), g, pal.accent_text);
+        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+    }
+
+    /// Gmail's chips under the toolbar of search results: a time range and a few filters, each
+    /// adding or taking away a search operator.
+    fn search_chips(&mut self, ui: &mut egui::Ui, q: &str) {
+        let pal = self.pal;
+        let toks: Vec<String> = q.split_whitespace().map(String::from).collect();
+        let has = |t: &str| toks.iter().any(|x| x.eq_ignore_ascii_case(t));
+        let without = |f: &dyn Fn(&str) -> bool| toks.iter().filter(|x| !f(x)).cloned().collect::<Vec<_>>().join(" ");
+        let mut next: Option<String> = None;
+        ui.horizontal(|ui| {
+            ui.set_height(40.0);
+            ui.add_space(16.0);
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let time = toks.iter().find_map(|t| t.strip_prefix("newer_than:").map(String::from));
+            let label = match time.as_deref() {
+                None => "Any time",
+                Some("7d") => "Last 7 days",
+                Some("30d") | Some("1m") => "Last 30 days",
+                Some("1y") => "Last year",
+                Some(_) => "Custom time",
+            };
+            let tr = crate::widgets::filter_chip(ui, label, time.is_some(), true, &pal);
+            egui::Popup::menu(&tr).show(|ui| {
+                ui.set_min_width(160.0);
+                for (name, v) in [("Any time", ""), ("Last 7 days", "7d"), ("Last 30 days", "30d"), ("Last year", "1y")] {
+                    if ui.button(name).clicked() {
+                        let base = without(&|x: &str| x.starts_with("newer_than:"));
+                        next = Some(if v.is_empty() { base } else { format!("{base} newer_than:{v}") });
+                    }
+                }
+            });
+            for (name, tok) in [("Is unread", "is:unread"), ("Has attachment", "has:attachment"), ("Starred", "is:starred")] {
+                let on = has(tok);
+                if crate::widgets::filter_chip(ui, name, on, false, &pal).clicked() {
+                    next = Some(if on { without(&|x: &str| x.eq_ignore_ascii_case(tok)) } else { format!("{q} {tok}") });
+                }
+            }
+            if ui.add(egui::Button::new(RichText::new("Advanced search").color(pal.link).size(13.0)).frame(false)).clicked() {
+                self.adv = Some(crate::top::Advanced { words: q.to_string(), ..Default::default() });
+            }
+        });
+        if let Some(n) = next {
+            let n = n.trim().to_string();
+            self.search = n.clone();
+            self.acts.push(Act::Search(n));
+        }
+    }
+
     /// Checks or unchecks a row; with Shift, everything from the last one to it.
     fn pick(&mut self, i: usize, shift: bool) {
         let ids = self.thread_ids_in_view();
@@ -248,7 +321,11 @@ impl App {
                 if l.clicked() && page > 0 {
                     self.acts.push(Act::Page(-1));
                 }
-                if count > 0 && !narrow {
+                if n_sel > 0 && !narrow {
+                    let n = if self.all_matching { self.selected.len() } else { n_sel };
+                    ui.label(crate::bidi::wt(ui, RichText::new(format!("{} selected", thousands(n as u32))).size(12.0).strong().color(pal.text)));
+                    ui.add_space(12.0);
+                } else if count > 0 && !narrow {
                     let from = page * size + 1;
                     let to = page * size + count;
                     let of = if has_next || est as usize > to { format!(" of {}", if est as usize > to { thousands(est) } else { "many".into() }) } else { format!(" of {}", thousands(to as u32)) };
@@ -568,6 +645,11 @@ impl App {
                 let g = crate::bidi::layout(ui.painter(), job);
                 ui.painter().galley(pos2(cx, cy - g.size().y / 2.0), g, pal.text);
             }
+        }
+        // dragged onto a folder or label on the left: the checked ones if this is one of them
+        if resp.drag_started() {
+            let ids = if self.selected.contains(&t.id) { self.targets() } else { vec![t.id.clone()] };
+            self.dragging = Some(ids);
         }
         // the whole row opens the conversation (clicks on the buttons above were taken first)
         if resp.clicked() {

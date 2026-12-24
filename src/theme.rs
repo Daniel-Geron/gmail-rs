@@ -70,6 +70,7 @@ pub mod icon {
     pub const ADD: &str = "\u{E710}";
     pub const SWITCH: &str = "\u{E8AB}";
     pub const PLAY: &str = "\u{E768}";
+    pub const COPY: &str = "\u{E8C8}";
 }
 
 #[derive(Clone, Copy)]

@@ -42,6 +42,24 @@ impl App {
                 if let Some(p) = pos {
                     ui.label(crate::bidi::wt(ui, RichText::new(format!("{} of {}", thousands((page * size + p + 1) as u32), thousands(est.max(ids.len() as u32)))).size(12.0).color(pal.dim)));
                 }
+                // open or fold every message (Gmail's ; and :)
+                let msgs: Vec<String> = self.acct().and_then(|a| a.threads.get(&open)).map(|t| t.messages.iter().map(|m| m.id.clone()).collect()).unwrap_or_default();
+                if msgs.len() > 1 {
+                    ui.add_space(10.0);
+                    let all_open = msgs.iter().all(|m| self.expanded.contains(m));
+                    let tip = if all_open { "Collapse all (:)" } else { "Expand all (;)" };
+                    let resp = icon_btn(ui, "", tip, 15.0, pal.dim);
+                    // Gmail's unfold / fold icon: two chevrons pointing apart (expand) or together (collapse)
+                    let c = resp.rect.center();
+                    for s in [-1.0f32, 1.0] {
+                        let (tip_y, arm_y) = if all_open { (s * 2.5, s * 7.0) } else { (s * 7.0, s * 2.5) };
+                        let pts = vec![egui::pos2(c.x - 5.0, c.y + arm_y), egui::pos2(c.x, c.y + tip_y), egui::pos2(c.x + 5.0, c.y + arm_y)];
+                        ui.painter().line(pts, egui::Stroke::new(1.6, pal.dim));
+                    }
+                    if resp.clicked() {
+                        self.expand_all(!all_open);
+                    }
+                }
             });
         });
         let Some(thread) = self.acct().and_then(|a| a.threads.get(&open)).cloned() else {
@@ -171,6 +189,14 @@ impl App {
             // header
             let head_h = if expanded { 52.0 } else { 56.0 };
             let (hr, hresp) = ui.allocate_exact_size(vec2(w, head_h), Sense::click());
+            if self.scroll_to_msg.as_deref() == Some(m.id.as_str()) {
+                self.scroll_to_msg = None;
+                ui.scroll_to_rect(hr, Some(Align::TOP));
+            }
+            // where n / p are
+            if self.msg_focus.is_some() && self.acct().and_then(|a| a.threads.get(&m.thread_id)).and_then(|t| t.messages.iter().position(|x| x.id == m.id)) == self.msg_focus {
+                ui.painter().rect_filled(Rect::from_min_size(hr.left_top() + vec2(0.0, 6.0), vec2(3.0, head_h - 12.0)), 1.5, pal.accent);
+            }
             let ar = Rect::from_center_size(pos2(hr.left() + 36.0, hr.top() + 26.0), vec2(40.0, 40.0));
             let pic = if m.from.email.eq_ignore_ascii_case(&me) { self.acct().map(|a| a.info.picture.clone()).unwrap_or_default() } else { String::new() };
             avatar(ui, &mut self.images, ar, &m.from.name, &m.from.email, &pic);
@@ -178,7 +204,42 @@ impl App {
             let name = if m.from.name.is_empty() { m.from.email.clone() } else { m.from.name.clone() };
             let ng = crate::bidi::no_wrap(ui.painter(), name.clone(), bold(14.0), pal.text);
             let nw = ng.size().x;
-            ui.painter().galley(pos2(nx, hr.top() + 8.0), ng, pal.text);
+            let name_rect = Rect::from_min_size(pos2(nx, hr.top() + 8.0), ng.size());
+            ui.painter().galley(name_rect.min, ng, pal.text);
+            if expanded {
+                // a click on the sender's name or picture: their card, to write to them, copy the
+                // address or find their other mail (a click, not hover: nothing pops up by itself)
+                let who = ui.interact(name_rect.union(Rect::from_center_size(ar.center(), ar.size())), Id::new(("who", &m.id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                if who.hovered() {
+                    ui.painter().hline(name_rect.x_range(), name_rect.bottom() - 1.0, Stroke::new(1.0, pal.text));
+                }
+                let (pname, pemail) = (name.clone(), m.from.email.clone());
+                egui::Popup::from_toggle_button_response(&who).close_behavior(egui::PopupCloseBehavior::CloseOnClick).show(|ui| {
+                    ui.set_min_width(300.0);
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::hover());
+                        avatar(ui, &mut self.images, r, &pname, &pemail, &pic);
+                        ui.vertical(|ui| {
+                            ui.add_space(6.0);
+                            ui.label(crate::bidi::wt(ui, RichText::new(&pname).font(bold(16.0)).color(pal.text)));
+                            ui.label(crate::bidi::wt_ltr(ui, RichText::new(&pemail).color(pal.dim)));
+                        });
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button(crate::bidi::wt(ui, format!("{}  Send email", icon::MAIL))).clicked() {
+                            self.acts.push(Act::Link(format!("mailto:{pemail}")));
+                        }
+                        if ui.button(crate::bidi::wt(ui, format!("{}  Copy address", icon::COPY))).clicked() {
+                            ui.ctx().copy_text(pemail.clone());
+                            self.acts.push(Act::Toast(format!("Copied {pemail}.")));
+                        }
+                        if ui.button(crate::bidi::wt(ui, format!("{}  Their emails", icon::SEARCH))).clicked() {
+                            self.acts.push(Act::Search(format!("from:{pemail}")));
+                        }
+                    });
+                });
+            }
             let right_w = 230.0;
             if expanded {
                 let addr = format!("<{}>", m.from.email);
@@ -186,14 +247,21 @@ impl App {
                 let mut job = egui::text::LayoutJob::simple_singleline(addr, font(12.0), pal.dim);
                 job.wrap = egui::text::TextWrapping::truncate_at_width(max);
                 let g = crate::bidi::layout(ui.painter(), job);
+                let addr_w = g.size().x;
                 ui.painter().galley(pos2(nx + nw + 6.0, hr.top() + 10.0), g, pal.dim);
-                if let Some(u) = &m.unsubscribe {
-                    let ur = Rect::from_min_size(pos2(nx + nw + 6.0 + (m.from.email.len() as f32 * 6.5).min(max) + 8.0, hr.top() + 6.0), vec2(80.0, 18.0));
+                if m.unsubscribe.is_some() || m.unsub_mailto.is_some() {
+                    // right after the address, underlined like Gmail's
+                    let ug = crate::bidi::no_wrap(ui.painter(), "Unsubscribe", font(12.0), pal.dim);
+                    let ur = Rect::from_min_size(pos2(nx + nw + 6.0 + addr_w + 10.0, hr.top() + 10.0), ug.size());
                     if ur.right() < hr.right() - right_w {
-                        let r = ui.interact(ur, Id::new(("unsub", &m.id)), Sense::click());
-                        crate::bidi::text(ui.painter(), ur.left_center(), Align2::LEFT_CENTER, "Unsubscribe", if r.hovered() { bold(12.0) } else { font(12.0) }, pal.dim);
+                        let r = ui.interact(ur.expand(3.0), Id::new(("unsub", &m.id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let c = if r.hovered() { pal.text } else { pal.dim };
+                        ui.painter().galley(ur.min, ug, c);
+                        ui.painter().hline(ur.x_range(), ur.bottom(), Stroke::new(1.0, c));
                         if r.clicked() {
-                            self.acts.push(Act::Link(u.clone()));
+                            let who = if m.from.name.is_empty() { m.from.email.clone() } else { m.from.name.clone() };
+                            let http = m.unsubscribe.clone().filter(|u| u.starts_with("http"));
+                            self.popup = Some(crate::app::Popup::Unsubscribe { who, acct: self.me(), http, mailto: m.unsub_mailto.clone(), one_click: m.one_click });
                         }
                     }
                 }
@@ -316,6 +384,20 @@ impl App {
                         self.composes.push(c);
                     }
                 });
+            }
+            // a sign-in or verification code: copy it without hunting for it
+            if !draft {
+                let head: String = m.text.as_deref().unwrap_or("").chars().take(600).collect();
+                if let Some(code) = crate::codes::find(&m.subject, &format!("{}\n{head}", m.snippet)) {
+                    ui.horizontal(|ui| {
+                        ui.add_space(72.0);
+                        if outline(ui, &format!("Copy code {code}"), Some(icon::COPY), pal.line, pal.text).tip("Puts the code on the clipboard").clicked() {
+                            ui.ctx().copy_text(code.clone());
+                            self.toast(format!("Code {code} copied."), None);
+                        }
+                    });
+                    ui.add_space(10.0);
+                }
             }
             self.body_ui(ui, m);
             self.attachments_ui(ui, m);
@@ -463,6 +545,12 @@ impl App {
             ui.add_space(72.0);
             let n = atts.len();
             ui.label(crate::bidi::wt(ui, RichText::new(format!("{} attachment{}", if n == 1 { "One".to_string() } else { n.to_string() }, if n == 1 { "" } else { "s" })).font(bold(14.0)).color(pal.text)));
+            if n > 1 {
+                ui.add_space(12.0);
+                if ui.add(egui::Button::new(RichText::new(format!("{}  Download all", icon::DOWNLOAD)).color(pal.link)).frame(false)).tip("Save every attachment to your Downloads folder").clicked() {
+                    self.acts.push(Act::DownloadAll(m.id.clone()));
+                }
+            }
         });
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {

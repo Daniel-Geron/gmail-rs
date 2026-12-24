@@ -106,6 +106,7 @@ const SOCIAL: &[T] = &[
 ];
 
 const UPDATES: &[T] = &[
+    T { from: ("Northwind ID", "no-reply@id.northwind.example"), subject: "Your sign-in code", snippet: "Your verification code is 482 910. It expires in 10 minutes. Don't share it with anyone.", mins_ago: 3, labels: &[INBOX, UNREAD, CAT_UPDATES], count: 1, attach: false },
     T { from: ("Quickship", "tracking@quickship.example"), subject: "Your package is out for delivery", snippet: "Order #44120 will arrive today between 2 PM and 6 PM.", mins_ago: 45, labels: &[INBOX, UNREAD, CAT_UPDATES], count: 1, attach: false },
     T { from: ("Cloud Notes", "no-reply@cloudnotes.example"), subject: "Security alert: new sign-in on Windows", snippet: "We noticed a new sign-in to your account. If this was you, you can ignore this message.", mins_ago: 60 * 12, labels: &[INBOX, CAT_UPDATES], count: 1, attach: false },
 ];
@@ -252,6 +253,9 @@ pub fn thread(acct: usize, id: &str) -> Option<Thread> {
             text,
             attachments,
             mailed_by: m.from_email.split('@').nth(1).unwrap_or("").into(),
+            // the newsletter takes one-click unsubscribes
+            unsubscribe: (id == "rt0").then(|| "https://example.com/unsub".to_string()),
+            one_click: id == "rt0",
             ..Default::default()
         });
     }

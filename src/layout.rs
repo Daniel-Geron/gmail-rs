@@ -182,11 +182,17 @@ impl View<'_> {
                     } else {
                         ui.painter().galley(pos, g, self.text);
                     }
+                    let mut on = false;
                     if let Some(p) = resp.hover_pos() {
                         if let Some((_, l)) = links.iter().find(|(r, _)| r.translate(o).expand(1.0).contains(p)) {
                             self.on_link(&resp, &laid.links[*l]);
+                            on = true;
                         }
                     }
+                    if resp.secondary_clicked() && !on {
+                        resp.ctx.data_mut(|d| d.remove::<String>(resp.id.with("menu_link")));
+                    }
+                    self.link_menu(&resp);
                 }
                 Item::Image { rect, radius, key, alt, link } if seen(rect) => {
                     let r = rect.translate(o);
@@ -202,11 +208,13 @@ impl View<'_> {
                     if let Some(l) = link {
                         let resp = ui.interact(r, self.salt.with(i), Sense::click());
                         self.on_link(&resp, &laid.links[*l]);
+                        self.link_menu(&resp);
                     }
                 }
                 Item::Hit { rect, link } if seen(rect) => {
                     let resp = ui.interact(rect.translate(o), self.salt.with(i), Sense::click());
                     self.on_link(&resp, &laid.links[*link]);
+                    self.link_menu(&resp);
                 }
                 Item::Quote { rect, id } if seen(rect) => {
                     let btn = egui::Button::new(egui::RichText::new("•••").size(11.0).color(self.text)).corner_radius(4.0).min_size(vec2(26.0, 12.0)).fill(if self.dark { Color32::from_gray(0x44) } else { Color32::from_gray(0xe8) });
@@ -229,6 +237,25 @@ impl View<'_> {
         if r.clicked() {
             self.clicked = Some(l.to_string());
         }
+        // the menu stays on the link that was right-clicked, wherever the pointer goes next
+        if r.secondary_clicked() {
+            r.ctx.data_mut(|d| d.insert_temp(r.id.with("menu_link"), l.to_string()));
+        }
+    }
+
+    /// Right-click on a link: open it, or copy where it goes.
+    fn link_menu(&mut self, r: &egui::Response) {
+        let Some(link) = r.ctx.data(|d| d.get_temp::<String>(r.id.with("menu_link"))) else { return };
+        r.context_menu(|ui| {
+            ui.set_min_width(190.0);
+            let mail = link.strip_prefix("mailto:").map(|m| m.split('?').next().unwrap_or(m).to_string());
+            if ui.button(if mail.is_some() { "Write to this address" } else { "Open link" }).clicked() {
+                self.clicked = Some(link.clone());
+            }
+            if ui.button(if mail.is_some() { "Copy email address" } else { "Copy link address" }).clicked() {
+                ui.ctx().copy_text(mail.clone().unwrap_or_else(|| link.clone()));
+            }
+        });
     }
 }
 
