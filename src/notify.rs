@@ -1,9 +1,11 @@
 //! Background notifications: `gmail-rs.exe --background`.
 //!
-//! A tiny headless process (no window, no egui) with a tray icon. Every 30 seconds it asks
+//! A tiny headless process (no window, no egui) with a tray icon. Every few seconds it asks
 //! Gmail what changed in each signed-in account (one cheap `history` request per account) and
 //! pops a Windows notification for new mail, with Archive and Mark as read buttons. It starts
-//! with Windows, so mail is announced even when the Gmail window is closed.
+//! with Windows, so mail is announced even when the Gmail window is closed. It also looks after
+//! what has to happen without the window: snoozed and scheduled mail (local.rs), and messages
+//! that couldn't be sent before it was closed (outbox.rs).
 
 use crate::api::{self, Api};
 use crate::auth;
@@ -11,7 +13,7 @@ use crate::config::{self, NotifyMode, Settings};
 use crate::model::*;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use windows::Data::Xml::Dom::XmlDocument;
@@ -58,7 +60,7 @@ pub fn agent_running() -> bool {
 }
 
 pub fn start_agent() {
-    if agent_running() {
+    if crate::sys::headless() || agent_running() {
         return;
     }
     if let Ok(exe) = std::env::current_exe() {
@@ -68,15 +70,44 @@ pub fn start_agent() {
 
 pub fn stop_agent() {
     let h = find_agent();
-    if !h.is_null() {
+    if !h.is_null() && !crate::sys::headless() {
         unsafe { PostMessageW(h, WM_CLOSE, 0, 0) };
+    }
+}
+
+/// Which accounts have something the helper looks after, also with notifications off.
+fn chores(s: &Settings) -> Vec<String> {
+    let rules = crate::local::load();
+    let mail = crate::outbox::waiting(&crate::keep::Store::new(false));
+    s.accounts.iter().map(|a| a.email.clone()).filter(|e| rules.needs_watch(e) || mail.contains(e)).collect()
+}
+
+/// Whether the helper has nothing to announce and nothing to look after. (It also runs with
+/// notifications off while something is snoozed, scheduled, muted or blocked, or waits to be
+/// sent.)
+fn idle(s: &Settings) -> bool {
+    // what can't be read right now may say otherwise
+    !s.unread && (s.accounts.is_empty() || !s.notifications && crate::local::known() && chores(s).is_empty())
+}
+
+/// Something the helper looks after came or went: starts, wakes or ends it.
+pub fn adjust(s: &Settings) {
+    if !chores(s).is_empty() {
+        set_autostart(true);
+        start_agent();
+        poke_agent();
+    } else if s.notifications {
+        poke_agent();
+    } else {
+        set_autostart(false);
+        stop_agent();
     }
 }
 
 /// Ask a running helper to check now (after signing in or changing settings).
 pub fn poke_agent() {
     let h = find_agent();
-    if !h.is_null() {
+    if !h.is_null() && !crate::sys::headless() {
         unsafe { PostMessageW(h, WM_COMMAND, CMD_SYNC, 0) };
     }
 }
@@ -91,6 +122,9 @@ fn reg_set(key: &str, name: Option<&str>, value: &str) {
 }
 
 pub fn set_autostart(enable: bool) {
+    if crate::sys::headless() {
+        return;
+    }
     let key = wide(RUN_KEY);
     let name = wide(RUN_VALUE);
     unsafe {
@@ -106,6 +140,9 @@ pub fn set_autostart(enable: bool) {
 
 /// Registers the notification identity (name + icon) and the `gmailrs:` link. Idempotent.
 pub fn register() {
+    if crate::sys::headless() {
+        return;
+    }
     let icon = config::data_dir().join("icon.png");
     // rewritten every start, so a new icon reaches the notifications too
     {
@@ -165,10 +202,17 @@ fn show_toast(xml: &str) -> windows::core::Result<()> {
 
 /// A plain notification from the app itself; clicking it opens the app.
 pub fn tell(title: &str, text: &str) {
-    if cfg!(test) {
-        eprintln!("notification: {title}: {text}");
+    #[cfg(test)]
+    {
+        crate::sys::LAUNCHED.lock().unwrap().push(format!("notification: {title}: {text}"));
         return;
     }
+    #[cfg(not(test))]
+    tell_windows(title, text);
+}
+
+#[cfg_attr(test, allow(dead_code))]
+fn tell_windows(title: &str, text: &str) {
     let x = format!(
         r#"<toast activationType="protocol" launch="{}"><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text></binding></visual><audio silent="true"/></toast>"#,
         esc(&link("open", "", "", &Settings::load().link_key)),
@@ -204,6 +248,16 @@ pub fn toast_note(n: &Note, sound: &str, key: &str) -> windows::core::Result<()>
     show_toast(&x)
 }
 
+/// A quiet notice (scheduled mail sent or not); a click opens the conversation.
+fn toast_info(account: &str, thread: &str, title: &str, text: &str, key: &str) -> windows::core::Result<()> {
+    let mut x = format!(r#"<toast activationType="protocol" launch="{}">"#, esc(&link("open", account, thread, key)));
+    x += r#"<visual><binding template="ToastGeneric">"#;
+    x += &format!("<text>{}</text><text>{}</text>", esc(title), esc(text));
+    x += &format!(r#"<text placement="attribution">{}</text>"#, esc(account));
+    x += r#"</binding></visual><audio silent="true"/></toast>"#;
+    show_toast(&x)
+}
+
 /// Several at once for one account: one summary instead of a pile.
 fn toast_summary(account: &str, notes: &[Note], sound: &str, key: &str) -> windows::core::Result<()> {
     let mut x = format!(r#"<toast activationType="protocol" launch="{}">"#, esc(&link("open", account, "", key)));
@@ -227,6 +281,11 @@ fn toast_summary(account: &str, notes: &[Note], sound: &str, key: &str) -> windo
 }
 
 pub fn test_notification() {
+    #[cfg(test)]
+    crate::sys::LAUNCHED.lock().unwrap().push("test notification".into());
+    if crate::sys::headless() {
+        return;
+    }
     register();
     let s = Settings::load();
     let account = s.accounts.first().map(|a| a.email.clone()).unwrap_or_else(|| "you@gmail.com".into());
@@ -248,6 +307,17 @@ struct Shared {
     /// account -> unread in Inbox (for the tray tooltip)
     unread: Mutex<Vec<(String, u32)>>,
     reauth: Mutex<Vec<String>>,
+    /// (account, conversation, title, text): scheduled mail went out or couldn't
+    infos: Mutex<Vec<(String, String, String, String)>>,
+    /// how many accounts have mail going out this moment
+    busy: AtomicUsize,
+}
+
+impl Shared {
+    fn say(&self, email: &str, thread: String, title: &str, text: String) {
+        self.infos.lock().unwrap().push((email.to_string(), thread, title.to_string(), text));
+        show_now();
+    }
 }
 
 struct Agent {
@@ -256,7 +326,11 @@ struct Agent {
     shared: Arc<Shared>,
     wake: mpsc::Sender<()>,
     paused_until: Option<Instant>,
-    reauth_shown: Vec<String>,
+    /// accounts whose sign-in has ended, as told in the last notice, and when that was
+    out_told: Vec<String>,
+    told_at: Option<Instant>,
+    /// one more ended then
+    out_since: Option<Instant>,
     taskbar_created: u32,
     tip: String,
 }
@@ -270,12 +344,15 @@ fn state_path() -> std::path::PathBuf {
 }
 
 fn load_state() -> HashMap<String, u64> {
-    std::fs::read_to_string(state_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    match crate::disk::load(&state_path()) {
+        crate::disk::Found::There(m) => m,
+        _ => HashMap::new(),
+    }
 }
 
 fn save_state(m: &HashMap<String, u64>) {
-    if let Ok(s) = serde_json::to_string(m) {
-        config::write_atomic(&state_path(), s);
+    if let Ok(s) = serde_json::to_vec(m) {
+        let _ = crate::disk::write(&state_path(), &s);
     }
 }
 
@@ -293,7 +370,7 @@ fn wanted(labels: &[String], mode: NotifyMode) -> bool {
 }
 
 /// Checks one account: where its history is now, and the new mail worth announcing.
-fn check(api: &Api, email: &str, mode: NotifyMode, start: Option<u64>) -> Result<(u64, Vec<Note>), String> {
+fn check(api: &Api, email: &str, mode: NotifyMode, start: Option<u64>, rules: &crate::local::Local) -> Result<(u64, Vec<Note>), String> {
     let Some(start) = start else { return Ok((api.profile()?.1, vec![])) };
     let h = match api.history(start) {
         Ok(h) => h,
@@ -301,8 +378,11 @@ fn check(api: &Api, email: &str, mode: NotifyMode, start: Option<u64>) -> Result
         Err(api::HistoryErr::Other(e)) => return Err(e),
     };
     let mut out = vec![];
+    // muted conversations and blocked senders (local.rs) need a look at every new message
+    let ruled = rules.muted.iter().any(|m| m.0 == email) || rules.blocked.iter().any(|b| b.0 == email);
     for (id, labels) in h.added.iter().take(25) {
-        if !wanted(labels, mode) {
+        let mine = labels.iter().any(|l| l == SENT || l == DRAFT);
+        if !wanted(labels, mode) && !(ruled && !mine) {
             continue;
         }
         let v = match api.message_meta(id) {
@@ -312,14 +392,21 @@ fn check(api: &Api, email: &str, mode: NotifyMode, start: Option<u64>) -> Result
         };
         // labels may have changed since (read on the phone already)
         let now_labels: Vec<String> = v.get("labelIds").and_then(|l| l.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
-        if !wanted(&now_labels, mode) {
+        if !wanted(&now_labels, mode) && !ruled {
             continue;
         }
         let meta = crate::mime::meta(&v);
+        let thread = v.get("threadId").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        if ruled && crate::local::apply_rule(api, rules, email, id, &thread, &meta.from_email, &now_labels) {
+            continue; // muted or blocked: moved, and not announced
+        }
+        if !wanted(&now_labels, mode) {
+            continue;
+        }
         let subject = v.pointer("/payload/headers").and_then(|h| h.as_array()).and_then(|a| a.iter().find(|h| h.get("name").and_then(|n| n.as_str()).is_some_and(|n| n.eq_ignore_ascii_case("Subject")))).and_then(|h| h.get("value")?.as_str()).map(crate::mime::decode_words).unwrap_or_default();
         out.push(Note {
             account: email.to_string(),
-            thread: v.get("threadId").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            thread,
             msg: id.clone(),
             from: if meta.from_name.is_empty() { meta.from_email.clone() } else { meta.from_name.clone() },
             subject,
@@ -350,6 +437,13 @@ struct Watch {
     stop: Arc<AtomicBool>,
 }
 
+impl Watch {
+    /// Whether its thread still runs. (It has the other half of `stop` for as long as it does.)
+    fn alive(&self) -> bool {
+        Arc::strong_count(&self.stop) > 1
+    }
+}
+
 impl Drop for Watch {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -366,10 +460,47 @@ fn watch(api: Api, email: String, refresh: String, shared: Arc<Shared>, state: S
     let gone = stop.clone();
     let _ = std::thread::Builder::new().stack_size(512 * 1024).spawn(move || {
         let mut counted: Option<Instant> = None;
+        let mut online = false;
+        let store = crate::keep::Store::new(false);
         while !gone.load(Ordering::Relaxed) {
-            let mode = Settings::load().notify_mode(&email);
+            let s = Settings::load();
+            // (all tests write to the same settings)
+            let mode = if cfg!(test) { NotifyMode::Primary } else if s.notifications { s.notify_mode(&email) } else { NotifyMode::Off };
             let start = state.lock().unwrap().get(&email).copied();
-            match check(&api, &email, mode, start) {
+            let rules = crate::local::load();
+            let named = |subject: &str| if subject.is_empty() { "(no subject)".to_string() } else { subject.to_string() };
+            shared.busy.fetch_add(1, Ordering::SeqCst);
+            // snoozed mail coming back, scheduled mail going out
+            for d in crate::local::run_due(&api, &email, &rules) {
+                match d {
+                    crate::local::Done::Back { thread, subject, from } if mode != NotifyMode::Off => {
+                        shared.notes.lock().unwrap().push_back(vec![Note { account: email.clone(), thread, msg: String::new(), from, subject, snippet: "Snoozed conversation, back in your inbox".into() }]);
+                    }
+                    crate::local::Done::Back { .. } => {}
+                    crate::local::Done::Sent { thread, subject, to } => {
+                        let to: Vec<String> = crate::mime::parse_addresses(&to).iter().map(|a| a.display()).collect();
+                        shared.say(&email, thread, "Scheduled message sent", format!("{} to {}", named(&subject), to.join(", ")));
+                    }
+                    crate::local::Done::Failed { subject, error } => {
+                        shared.say(&email, String::new(), "Scheduled message not sent", format!("{}: {} It's in Drafts.", named(&subject), crate::sending::plain(&error)));
+                    }
+                }
+                show_now();
+            }
+            // messages the window couldn't send before it was closed
+            for l in crate::outbox::visit(&store, &email, &api, online) {
+                match l {
+                    crate::outbox::Left::Sent { thread, subject, to } => shared.say(&email, thread, "Message sent", format!("{} to {to}", named(&subject))),
+                    crate::outbox::Left::Refused { subject, error } => shared.say(&email, String::new(), "Your message wasn't sent", format!("{}: {} It's open again when you start gmail-rs.", named(&subject), crate::sending::plain(&error))),
+                }
+            }
+            shared.busy.fetch_sub(1, Ordering::SeqCst);
+            let checked = check(&api, &email, mode, start, &rules);
+            online = checked.is_ok();
+            if online {
+                shared.reauth.lock().unwrap().retain(|e| *e != email);
+            }
+            match checked {
                 Ok((at, notes)) => {
                     if start != Some(at) {
                         counted = None;
@@ -421,7 +552,7 @@ fn watch(api: Api, email: String, refresh: String, shared: Arc<Shared>, state: S
 /// Shows waiting notifications without waiting for the timer.
 fn show_now() {
     let h = find_agent();
-    if !h.is_null() {
+    if !h.is_null() && !crate::sys::headless() {
         unsafe { PostMessageW(h, WM_TIMER, 1, 0) };
     }
 }
@@ -433,16 +564,19 @@ fn worker(client: config::ClientCreds, shared: Arc<Shared>, wake: mpsc::Receiver
     loop {
         let s = Settings::load();
         let mut on: HashMap<String, String> = HashMap::new();
-        for a in &s.accounts {
-            if s.notify_mode(&a.email) != NotifyMode::Off {
-                if let Some(refresh) = auth::stored_refresh_token(&a.email) {
-                    on.insert(a.email.clone(), refresh);
-                }
+        let chores = chores(&s);
+        let wanted: Vec<&String> = s.accounts.iter().map(|a| &a.email).filter(|e| s.notifications && s.notify_mode(e) != NotifyMode::Off || chores.contains(e)).collect();
+        for email in &wanted {
+            if let Some(refresh) = auth::stored_refresh_token(email) {
+                on.insert(email.to_string(), refresh);
             }
         }
-        // signed out, turned off, or signed in anew (which replaces the token)
-        watches.retain(|email, w| on.get(email) == Some(&w.refresh));
-        state.lock().unwrap().retain(|k, _| on.contains_key(k));
+        // signed out, turned off, or signed in anew (which replaces the token); one that crashed
+        // starts again
+        watches.retain(|email, w| on.get(email) == Some(&w.refresh) && w.alive());
+        // (right after Windows starts it may not give out the sign-ins yet: the place where the
+        // last look ended is kept, or what came since would never be announced)
+        state.lock().unwrap().retain(|k, _| wanted.contains(&k));
         shared.unread.lock().unwrap().retain(|(k, _)| on.contains_key(k));
         for (email, refresh) in on {
             if !watches.contains_key(&email) {
@@ -451,7 +585,9 @@ fn worker(client: config::ClientCreds, shared: Arc<Shared>, wake: mpsc::Receiver
             }
         }
         match wake.recv_timeout(Duration::from_secs(30)) {
-            Ok(()) => watches.values().for_each(|w| drop(w.look.send(()))),
+            Ok(()) => watches.values().for_each(|w| {
+                let _ = w.look.send(());
+            }),
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
@@ -520,9 +656,22 @@ fn make_icon() -> HICON {
     unsafe { CreateIcon(GetModuleHandleW(std::ptr::null()), size as i32, size as i32, 1, 32, and_mask.as_ptr(), bgra.as_ptr()) }
 }
 
+/// The notice that accounts have to be signed in to again: title and text.
+fn signed_out(who: &[String]) -> (String, String) {
+    match who {
+        [one] => (format!("Signed out: {one}"), "Click here to open gmail-rs and sign in again. Until then there's no new mail from this account.".into()),
+        _ => (format!("{} accounts are signed out", who.len()), format!("Click here to open gmail-rs and sign in again. Until then there's no new mail from {}.", who.join(", "))),
+    }
+}
+
 fn tick(a: &mut Agent) {
     let s = Settings::load();
-    if !s.notifications || s.accounts.is_empty() {
+    for (account, thread, title, text) in std::mem::take(&mut *a.shared.infos.lock().unwrap()) {
+        let _ = toast_info(&account, &thread, &title, &text, &s.link_key);
+    }
+    // it's not needed any more
+    if a.shared.busy.load(Ordering::SeqCst) == 0 && idle(&s) {
+        set_autostart(false);
         unsafe { PostMessageW(a.hwnd, WM_CLOSE, 0, 0) };
         return;
     }
@@ -531,8 +680,12 @@ fn tick(a: &mut Agent) {
     let mut unread = a.shared.unread.lock().unwrap().clone();
     unread.sort_by_key(|(e, _)| s.accounts.iter().position(|x| x.email == *e));
     let mut tip = "gmail-rs".to_string();
-    for (e, n) in &unread {
+    let out: Vec<String> = a.shared.reauth.lock().unwrap().clone();
+    for (e, n) in unread.iter().filter(|u| !out.contains(&u.0)) {
         tip += &format!("\n{e}: {n} unread");
+    }
+    if !out.is_empty() {
+        tip += &format!("\n{}", signed_out(&out).0);
     }
     if paused {
         tip += "\nNotifications paused";
@@ -541,13 +694,14 @@ fn tick(a: &mut Agent) {
         unsafe { set_tip(a.hwnd, a.icon, &tip) };
         a.tip = tip;
     }
-    let reauth: Vec<String> = a.shared.reauth.lock().unwrap().clone();
-    for e in reauth {
-        if !a.reauth_shown.contains(&e) {
-            a.reauth_shown.push(e.clone());
-            let n = Note { account: e.clone(), thread: String::new(), msg: String::new(), from: "gmail-rs".into(), subject: format!("Sign in again to get notifications for {e}"), snippet: "Open gmail-rs and choose Sign in.".into() };
-            let _ = toast_note(&n, crate::sounds::NONE, &s.link_key);
-        }
+    a.out_told.retain(|e| out.contains(e));
+    if out.iter().all(|e| a.out_told.contains(e)) {
+        a.out_since = None;
+    } else if a.out_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(20) && a.told_at.is_none_or(|t| t.elapsed() > Duration::from_secs(3600)) {
+        // (they tend to end one after the other: one notice for all of them)
+        let (title, text) = signed_out(&out);
+        let _ = toast_info(&out[0], "", &title, &text, &s.link_key);
+        (a.out_told, a.told_at, a.out_since) = (out, Some(Instant::now()), None);
     }
     // one batch per tick, so several at once don't replace each other
     let batch = a.shared.notes.lock().unwrap().pop_front();
@@ -580,10 +734,11 @@ fn tick(a: &mut Agent) {
 }
 
 fn show_menu(hwnd: HWND, paused: bool) {
+    let on = Settings::load().notifications;
     unsafe {
         let menu = CreatePopupMenu();
-        let items: [(usize, &str); 4] = [(CMD_OPEN, "Open Gmail"), (CMD_SYNC, "Check for mail now"), (CMD_PAUSE, if paused { "Resume notifications" } else { "Pause for 1 hour" }), (CMD_OFF, "Turn off notifications")];
-        for (id, text) in items {
+        let items: [(usize, &str); 4] = [(CMD_OPEN, "Open Gmail"), (CMD_SYNC, "Check for mail now"), (CMD_PAUSE, if paused { "Resume notifications" } else { "Pause for 1 hour" }), (CMD_OFF, if on { "Turn off notifications" } else { "Turn on notifications" })];
+        for (id, text) in items.into_iter().filter(|i| on || i.0 != CMD_PAUSE) {
             let t = wide(text);
             AppendMenuW(menu, MF_STRING, id, t.as_ptr());
         }
@@ -618,16 +773,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     a.paused_until = if paused { None } else { Some(Instant::now() + Duration::from_secs(3600)) };
                 }
                 CMD_SYNC => {
-                    a.reauth_shown.clear();
                     a.shared.reauth.lock().unwrap().clear();
                     let _ = a.wake.send(());
                 }
                 CMD_OFF => {
                     let mut s = Settings::load();
-                    s.notifications = false;
+                    s.notifications = !s.notifications;
                     s.save();
-                    set_autostart(false);
-                    unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+                    if s.notifications {
+                        set_autostart(true);
+                    }
+                    let _ = a.wake.send(());
+                    // (without anything else to do it ends here)
+                    tick(a);
                 }
                 CMD_QUIT => unsafe {
                     PostMessageW(hwnd, WM_CLOSE, 0, 0);
@@ -664,8 +822,7 @@ pub fn run_agent() {
     if agent_running() {
         return;
     }
-    let s = Settings::load();
-    if !s.notifications || s.accounts.is_empty() {
+    if idle(&Settings::load()) {
         return;
     }
     let Some(client) = config::load_client() else { return };
@@ -690,7 +847,7 @@ pub fn run_agent() {
         add_tray(hwnd, icon, "gmail-rs");
         let tc = wide("TaskbarCreated");
         AGENT.with(|cell| {
-            *cell.borrow_mut() = Some(Agent { hwnd, icon, shared, wake: wake_tx, paused_until: None, reauth_shown: vec![], taskbar_created: RegisterWindowMessageW(tc.as_ptr()), tip: "Gmail".into() })
+            *cell.borrow_mut() = Some(Agent { hwnd, icon, shared, wake: wake_tx, paused_until: None, out_told: vec![], told_at: None, out_since: None, taskbar_created: RegisterWindowMessageW(tc.as_ptr()), tip: "Gmail".into() })
         });
         SetTimer(hwnd, 1, 2_000, None);
         let mut msg: MSG = std::mem::zeroed();
@@ -723,7 +880,15 @@ pub fn handle_link(link: &str) -> bool {
             let (Some(client), Some(refresh)) = (config::load_client(), auth::stored_refresh_token(&account)) else { return true };
             let api = Api::new(client, refresh);
             let remove: &[&str] = if action == "archive" { &[INBOX, UNREAD] } else { &[UNREAD] };
-            let _ = api.modify_threads(&[thread], &[], remove);
+            // (a connection that's gone for a moment isn't the end of it)
+            let start = Instant::now();
+            while let Err(e) = api.modify_threads(std::slice::from_ref(&thread), &[], remove) {
+                if !api::is_temporary(&e) || start.elapsed() > Duration::from_secs(60) {
+                    tell(if action == "archive" { "The conversation couldn't be archived" } else { "The conversation couldn't be marked as read" }, &crate::sending::plain(&e));
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(3));
+            }
             true
         }
         "copy" if key_ok => {
@@ -737,7 +902,7 @@ pub fn handle_link(link: &str) -> bool {
         "open" => {
             if key_ok {
                 let v = serde_json::json!({ "account": account, "thread": thread });
-                let _ = std::fs::write(config::data_dir().join("open.json"), v.to_string());
+                let _ = crate::disk::write(&config::data_dir().join("open.json"), v.to_string().as_bytes());
             }
             // an open window picks the request up; otherwise start one
             crate::sys::focus_existing()
@@ -764,12 +929,154 @@ fn pct_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// What the helper does for an account all day, against the stand-in for Gmail.
+#[test]
+fn looks_after_an_account() {
+    use crate::fake::{Fake, Trouble};
+    use crate::local::{Scheduled, Snooze, update};
+    let g = Fake::start();
+    let me = "dana.helper@gmail.com".to_string();
+    let (later, talk) = {
+        let mut s = g.now();
+        s.me = me.clone();
+        let a = s.mail_from("Ron <ron@x.com>", "Later", "x", None, &[], 60);
+        let b = s.mail_from("Noa <noa@x.com>", "Long talk", "x", None, &["INBOX"], 50);
+        (a.thread, b.thread)
+    };
+    let shared = Arc::new(Shared::default());
+    let state: State = Default::default();
+    let w = std::cell::RefCell::new(watch(g.api(), me.clone(), "refresh".into(), shared.clone(), state.clone()));
+    let until = |what: &str, f: &dyn Fn() -> bool| {
+        let end = Instant::now() + Duration::from_secs(40);
+        while !f() {
+            assert!(Instant::now() < end, "{what}: {:?}, {:?}", shared.infos.lock().unwrap(), g.now().log.iter().rev().take(5).collect::<Vec<_>>());
+            let _ = w.borrow().look.send(());
+            std::thread::sleep(Duration::from_millis(60));
+        }
+    };
+    // the next notification, and that nothing else comes with it
+    let news = |what: &str| -> String {
+        until(what, &|| !shared.notes.lock().unwrap().is_empty());
+        let all: Vec<Note> = shared.notes.lock().unwrap().drain(..).flatten().collect();
+        assert!(all.iter().all(|n| n.account == me));
+        all.iter().map(|n| format!("{}: {} ({})", n.from, n.subject, n.snippet)).collect::<Vec<_>>().join(", ")
+    };
+    let told = |what: &str| -> (String, String) {
+        until(what, &|| !shared.infos.lock().unwrap().is_empty());
+        let (account, _, title, text) = shared.infos.lock().unwrap().remove(0);
+        assert_eq!(account, me);
+        (title, text)
+    };
+    let come = |from: &str, subject: &str, thread: Option<&str>, labels: &[&str]| drop(g.now().mail_from(from, subject, "At eight?", thread, labels, 0));
+    // what's there already isn't news
+    until("where it begins", &|| state.lock().unwrap().contains_key(&me));
+    until("the number for the tray", &|| shared.unread.lock().unwrap().contains(&(me.clone(), 0)));
+    assert!(shared.notes.lock().unwrap().is_empty());
+    // new mail; the other tabs' isn't announced unless one wants it
+    come("Shop <shop@x.com>", "Sale", None, &["INBOX", "UNREAD", "CATEGORY_PROMOTIONS"]);
+    come("Ron Cohen <ron@x.com>", "Dinner", None, &["INBOX", "UNREAD"]);
+    assert_eq!(news("new mail"), "Ron Cohen: Dinner (At eight?)");
+    // muted and blocked: out of the way, without a word
+    update(|l| {
+        l.muted.push((me.clone(), talk.clone()));
+        l.blocked.push((me.clone(), "pest@x.com".into()));
+    });
+    // (the look that's going on may not know that yet)
+    let looks = g.asked("history");
+    until("another look", &|| g.asked("history") > looks + 1);
+    come("Noa <noa@x.com>", "Re: Long talk", Some(&talk), &["INBOX", "UNREAD"]);
+    come("Pest <pest@x.com>", "Buy this", None, &["INBOX", "UNREAD"]);
+    until("muted and blocked", &|| {
+        let s = g.now();
+        s.mail.iter().any(|m| m.read().subject == "Re: Long talk" && !m.has(INBOX)) && s.mail.iter().any(|m| m.read().subject == "Buy this" && m.has(SPAM) && !m.has(INBOX))
+    });
+    // snoozed mail comes back when it's time, and mail that was scheduled goes out
+    let draft = {
+        let mut s = g.now();
+        s.draft(&format!("From: {me}\r\nTo: Noa <noa@x.com>\r\nSubject: Report\r\n\r\nHere it is."), "");
+        s.drafts.keys().next().unwrap().clone()
+    };
+    update(|l| {
+        l.snoozed.push(Snooze { acct: me.clone(), thread: later.clone(), until: 1000, subject: "Later".into(), from: "Ron".into() });
+        l.scheduled.push(Scheduled { acct: me.clone(), draft, at: 1000, subject: "Report".into(), to: "Noa <noa@x.com>".into(), ..Default::default() });
+    });
+    assert_eq!(told("scheduled mail"), ("Scheduled message sent".to_string(), "Report to Noa".to_string()));
+    assert_eq!(news("snoozed mail"), "Ron: Later (Snoozed conversation, back in your inbox)");
+    let mailbox = || {
+        let s = g.now();
+        (s.labels_of(&later), s.sent().len(), s.drafts.len())
+    };
+    assert_eq!(mailbox(), ("INBOX,UNREAD".to_string(), 1, 0));
+    let l = crate::local::load();
+    assert!(!l.snoozed.iter().any(|s| s.acct == me) && !l.scheduled.iter().any(|s| s.acct == me));
+    // what the window left behind when it was closed: sent as soon as there's a connection
+    let store = crate::keep::Store::new(false);
+    let left = |subject: &str| {
+        let mut c = crate::compose::Compose::new(1, &config::AccountInfo { email: me.clone(), name: "Dana".into(), ..Default::default() }, "");
+        c.to = vec![crate::model::Address { name: "Noa".into(), email: "noa@x.com".into() }].into();
+        (c.subject, c.body) = (subject.into(), "see you".into());
+        c.out = Some(crate::outbox::Out::now(5));
+        store.save(&c);
+        store.flush();
+        c.key
+    };
+    g.now().offline = true;
+    let key = left("Plan");
+    until("a try without a connection", &|| store.peek(&key).is_some_and(|c| c.out.is_some_and(|o| crate::api::is_network(&o.error))));
+    g.now().offline = false;
+    assert_eq!(told("what the window left"), ("Message sent".to_string(), "Plan to Noa".to_string()));
+    assert_eq!((mailbox().1, mailbox().2, store.peek(&key).is_none()), (2, 0, true));
+    // Gmail doesn't want it: it says why, and doesn't try again
+    g.trouble("drafts/send", &[Trouble::Status(400, "Invalid To header")]);
+    let key = left("Plan B");
+    let (title, text) = told("what's wrong with it");
+    assert_eq!(title, "Your message wasn't sent");
+    assert_eq!(text, "Plan B: Gmail doesn't accept an address in the \"To\" field. Please check the addresses, then send it again. It's open again when you start gmail-rs.");
+    assert!(store.peek(&key).is_some_and(|c| c.out.is_none() && c.body == "see you"));
+    // the sign-in ends, and comes back
+    g.now().signed_out = true;
+    until("signed out", &|| shared.reauth.lock().unwrap().contains(&me));
+    come("Ron <ron@x.com>", "Are you there?", None, &["INBOX", "UNREAD"]);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(shared.notes.lock().unwrap().is_empty());
+    // (that's another token: see `worker`)
+    g.now().signed_out = false;
+    w.replace(watch(g.api(), me.clone(), "another".into(), shared.clone(), state.clone()));
+    assert_eq!(news("what came meanwhile"), "Ron: Are you there? (At eight?)");
+    assert!(shared.reauth.lock().unwrap().is_empty());
+    // an account that isn't watched any more
+    assert!(w.borrow().alive());
+    drop(w);
+    std::thread::sleep(Duration::from_millis(500));
+    let asked = g.now().log.len();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(g.now().log.len(), asked);
+    store.remove(&key);
+    store.flush();
+    assert!(shared.infos.lock().unwrap().is_empty() && shared.notes.lock().unwrap().is_empty());
+    // one that crashed is noticed (and started again)
+    let ((look, _looks), stop) = (mpsc::channel(), Arc::new(AtomicBool::new(false)));
+    let has = stop.clone();
+    let crashed = Watch { refresh: String::new(), look, stop };
+    assert!(crashed.alive());
+    let end = std::thread::spawn(move || {
+        let _has = has;
+        panic!("(made for the test)")
+    });
+    assert!(end.join().is_err() && !crashed.alive());
+    // the notice for signed-out accounts
+    let who = ["dana@x.com".to_string(), "work@x.com".to_string()];
+    assert_eq!(signed_out(&who[..1]).0, "Signed out: dana@x.com");
+    assert_eq!(signed_out(&who), ("2 accounts are signed out".to_string(), "Click here to open gmail-rs and sign in again. Until then there's no new mail from dana@x.com, work@x.com.".to_string()));
+}
+
 /// How long after a mail lands in the inbox the watcher has read it. Puts mails (already read, so
 /// nothing is announced) into the inbox of `GM_SEND_TEST` and bins them again.
 #[test]
 #[ignore]
 fn watch_speed() {
     let Ok(email) = std::env::var("GM_SEND_TEST") else { return };
+    config::follow_env();
     let refresh = auth::stored_refresh_token(&email).unwrap();
     let api = Api::new(config::load_client().unwrap(), refresh.clone());
     let state: State = Arc::new(Mutex::new(load_state()));

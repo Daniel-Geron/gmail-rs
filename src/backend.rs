@@ -56,6 +56,8 @@ pub struct Script {
     start: Instant,
     steps: std::collections::VecDeque<(f64, String)>,
     release: Option<(egui::Pos2, egui::PointerButton)>,
+    /// Ctrl, Shift or Alt are down
+    held: bool,
     log: Option<std::path::PathBuf>,
     /// a picture asked for by `s:name`
     pub shot: Option<String>,
@@ -73,11 +75,11 @@ impl Script {
                 Some((t.trim().parse::<f64>().ok()?, step.to_string()))
             })
             .collect();
-        Some(Script { start: Instant::now(), steps, release: None, log: std::env::var_os("GM_SCRIPT_LOG").map(Into::into), shot: None, quit: false })
+        Some(Script { start: Instant::now(), steps, release: None, held: false, log: std::env::var_os("GM_SCRIPT_LOG").map(Into::into), shot: None, quit: false })
     }
 
     pub fn pending(&self) -> bool {
-        !self.steps.is_empty() || self.release.is_some()
+        !self.steps.is_empty() || self.release.is_some() || self.held
     }
 
     /// Adds this frame's scripted events; true while more are to come.
@@ -86,6 +88,9 @@ impl Script {
         if let Some((p, b)) = self.release.take() {
             ev.push(Event::PointerButton { pos: p, button: b, pressed: false, modifiers: Modifiers::NONE });
             return self.pending();
+        }
+        if std::mem::take(&mut self.held) {
+            ev.push(Event::ModifiersChanged(Modifiers::NONE));
         }
         let now = self.start.elapsed().as_secs_f64();
         if let Some((t, _)) = self.steps.front() {
@@ -125,18 +130,15 @@ impl Script {
                         modifiers: Modifiers::NONE,
                     }),
                     "k" => {
-                        let (mods, name) = match (arg.strip_prefix("ctrl+"), arg.strip_prefix("shift+")) {
-                            (Some(n), _) => (Modifiers::CTRL, n),
-                            (_, Some(n)) => (Modifiers::SHIFT, n),
-                            _ => (Modifiers::NONE, arg),
-                        };
-                        if let Some(key) = egui::Key::from_name(name) {
-                            for pressed in [true, false] {
-                                ev.push(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: mods });
-                            }
-                        }
+                        ev.extend(key_events(arg));
+                        self.held = arg.contains('+');
                     }
                     "t" => ev.push(Event::Text(arg.to_string())),
+                    // Ctrl+V: text, or files copied in Explorer
+                    "p" => ev.push(Event::Paste(arg.replace("\\n", "\n"))),
+                    "f" => PASTED.lock().unwrap_or_else(|e| e.into_inner()).extend(arg.split('|').map(Into::into)),
+                    // a letter after another, all in one frame (a busy PC)
+                    "l" => ev.extend(arg.chars().map(|c| Event::Text(c.to_string()))),
                     "s" => self.shot = Some(arg.to_string()),
                     "b" => {
                         let b = if arg == "forward" { PointerButton::Extra2 } else { PointerButton::Extra1 };
@@ -150,6 +152,56 @@ impl Script {
             }
         }
         self.pending()
+    }
+}
+
+/// A key for a test, also "ctrl+shift+Num7": pressed and let go. (Ctrl and the like stay down.)
+pub fn key_events(name: &str) -> Vec<egui::Event> {
+    use egui::{Event, Modifiers};
+    let mut ev = vec![];
+    let (mut mods, mut name) = (Modifiers::NONE, name);
+    while let Some((m, rest)) = name.split_once('+').filter(|x| !x.1.is_empty()) {
+        match m {
+            "ctrl" => (mods.ctrl, mods.command) = (true, true),
+            "shift" => mods.shift = true,
+            "alt" => mods.alt = true,
+            _ => break,
+        }
+        name = rest;
+    }
+    if mods.any() {
+        ev.push(Event::ModifiersChanged(mods));
+    }
+    // (Windows' copy and cut come as events of their own)
+    match (name, mods.command && !mods.shift) {
+        ("C", true) => ev.push(Event::Copy),
+        ("X", true) => ev.push(Event::Cut),
+        _ => {}
+    }
+    let key = egui::Key::from_name(name.strip_prefix("Num").unwrap_or(name)).unwrap_or_else(|| panic!("no such key: {name:?}"));
+    for pressed in [true, false] {
+        ev.push(Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: mods });
+    }
+    ev
+}
+
+static PASTED: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(vec![]);
+
+/// Files copied in Explorer that were pasted since last asked (egui knows only text and pictures).
+pub fn pasted_files() -> Vec<std::path::PathBuf> {
+    std::mem::take(&mut *PASTED.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Ctrl+V or Shift+Insert, whatever the keyboard's language is.
+fn is_paste(k: &winit::event::KeyEvent) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
+    use winit::keyboard::{KeyCode, PhysicalKey};
+    let down = |vk: u16| unsafe { GetKeyState(vk as i32) } < 0;
+    let (ctrl, shift, alt) = (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
+    k.state.is_pressed() && !k.repeat && !alt && match k.physical_key {
+        PhysicalKey::Code(KeyCode::KeyV) => ctrl && !shift,
+        PhysicalKey::Code(KeyCode::Insert) => shift && !ctrl,
+        _ => false,
     }
 }
 
@@ -191,7 +243,7 @@ impl<A: App, F: FnOnce(&egui::Context) -> A> Runner<A, F> {
         let mut raw = gfx.state.take_egui_input(&window);
         if let Some(s) = self.script.as_mut() {
             if s.quit {
-                std::process::exit(0);
+                crate::sys::quit();
             }
             if s.feed(&mut raw.events) {
                 // keep frames coming so later steps run on time
@@ -237,7 +289,7 @@ impl<A: App, F: FnOnce(&egui::Context) -> A> Runner<A, F> {
             tess_time = tt.elapsed();
             if gfx.surface.resize(w, h).is_ok() {
                 if let Ok(mut buf) = gfx.surface.buffer_mut() {
-                    raster::paint_frame(&mut buf, size.width as usize, size.height as usize, self.clear_color, &self.textures, &prims, full.pixels_per_point);
+                    raster::paint_frame(&mut buf, size.width as usize, size.height as usize, self.clear_color, &mut self.textures, &prims, full.pixels_per_point);
                     let _ = buf.present();
                 }
             }
@@ -322,6 +374,12 @@ impl<A: App, F: FnOnce(&egui::Context) -> A> ApplicationHandler<UserEvent> for R
             }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 gfx.window.request_redraw();
+            }
+            WindowEvent::KeyboardInput { event, .. } if is_paste(event) => {
+                if let Ok(files) = arboard::Clipboard::new().and_then(|mut c| c.get().file_list()) {
+                    PASTED.lock().unwrap_or_else(|e| e.into_inner()).extend(files);
+                    gfx.window.request_redraw();
+                }
             }
             _ => {}
         }

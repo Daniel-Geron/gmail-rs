@@ -5,73 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Segoe Fluent Icons / Segoe MDL2 Assets code points (ship with Windows).
-pub mod icon {
-    pub const MENU: &str = "\u{E700}";
-    pub const SEARCH: &str = "\u{E721}";
-    pub const SETTINGS: &str = "\u{E713}";
-    pub const MAIL: &str = "\u{E715}";
-    pub const INBOX: &str = "\u{E8A0}";
-    pub const STAR: &str = "\u{E734}";
-    pub const STAR_FILL: &str = "\u{E735}";
-    pub const CLOCK: &str = "\u{E823}";
-    pub const SEND: &str = "\u{E724}";
-    pub const DRAFT: &str = "\u{E8A5}";
-    pub const DELETE: &str = "\u{E74D}";
-    pub const SPAM: &str = "\u{E7BA}";
-    pub const LABEL: &str = "\u{E8EC}";
-    pub const IMPORTANT: &str = "\u{E8C9}";
-    pub const ARCHIVE: &str = "\u{E7B8}";
-    pub const READ: &str = "\u{E8C3}";
-    pub const UNREAD: &str = "\u{E715}";
-    pub const REFRESH: &str = "\u{E72C}";
-    pub const MORE: &str = "\u{E712}";
-    pub const MORE_V: &str = "\u{E10C}";
-    pub const LEFT: &str = "\u{E76B}";
-    pub const RIGHT: &str = "\u{E76C}";
-    pub const DOWN: &str = "\u{E70D}";
-    pub const UP: &str = "\u{E70E}";
-    pub const BACK: &str = "\u{E72B}";
-    pub const REPLY: &str = "\u{E97A}";
-    pub const REPLY_ALL: &str = "\u{E8C2}";
-    pub const FORWARD: &str = "\u{E72A}";
-    pub const ATTACH: &str = "\u{E723}";
-    pub const PEOPLE: &str = "\u{E716}";
-    pub const PERSON: &str = "\u{E77B}";
-    pub const ADD_PERSON: &str = "\u{E8FA}";
-    pub const SIGN_OUT: &str = "\u{F3B1}";
-    pub const DOWNLOAD: &str = "\u{E896}";
-    pub const OPEN: &str = "\u{E8A7}";
-    pub const CLOSE: &str = "\u{E8BB}";
-    pub const MINIMIZE: &str = "\u{E921}";
-    pub const EXPAND: &str = "\u{E740}";
-    pub const SHRINK: &str = "\u{E73F}";
-    pub const BELL: &str = "\u{EA8F}";
-    pub const INFO: &str = "\u{E946}";
-    pub const CHAT: &str = "\u{E8BD}";
-    pub const TAG: &str = "\u{E8EC}";
-    pub const CHECK: &str = "\u{E73E}";
-    pub const BOX: &str = "\u{E739}";
-    pub const BOX_CHECKED: &str = "\u{E73A}";
-    pub const BOX_PARTIAL: &str = "\u{E73C}";
-    pub const PENCIL: &str = "\u{E70F}";
-    pub const PRINT: &str = "\u{E749}";
-    pub const UNDO: &str = "\u{E7A7}";
-    pub const FOLDER: &str = "\u{E8B7}";
-    pub const MOVE: &str = "\u{E8DE}";
-    pub const FILTER: &str = "\u{E71C}";
-    pub const BLOCK: &str = "\u{F140}";
-    pub const LINK: &str = "\u{E71B}";
-    pub const SCHEDULE: &str = "\u{E787}";
-    pub const CODE: &str = "\u{E943}";
-    pub const PICTURE: &str = "\u{EB9F}";
-    pub const SPLIT: &str = "\u{E89F}";
-    pub const DENSITY: &str = "\u{E8FD}";
-    pub const KEYBOARD: &str = "\u{E765}";
-    pub const ADD: &str = "\u{E710}";
-    pub const SWITCH: &str = "\u{E8AB}";
-    pub const PLAY: &str = "\u{E768}";
-    pub const COPY: &str = "\u{E8C8}";
-}
+pub(crate) use crate::icons as icon;
 
 #[derive(Clone, Copy)]
 pub struct Pal {
@@ -112,6 +46,12 @@ pub const fn hex(v: u32) -> Color32 {
     Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
 }
 
+/// What the pointer is on gets a veil of the text's color: it shows on every ground (the list, a
+/// menu, a chosen row).
+fn over(text: Color32, dark: bool) -> Color32 {
+    text.gamma_multiply(if dark { 0.1 } else { 0.09 })
+}
+
 fn gmail(dark: bool) -> Pal {
     if dark {
         Pal {
@@ -122,7 +62,7 @@ fn gmail(dark: bool) -> Pal {
             text: hex(0xe3e3e3),
             dim: hex(0xc4c7c5),
             faint: hex(0x8e918f),
-            hover: hex(0x2c2d2f),
+            hover: over(hex(0xe3e3e3), dark),
             nav_on: hex(0x004a77),
             nav_on_text: hex(0xc2e7ff),
             compose: hex(0x37393b),
@@ -152,7 +92,7 @@ fn gmail(dark: bool) -> Pal {
             text: hex(0x1f1f1f),
             dim: hex(0x444746),
             faint: hex(0x747775),
-            hover: hex(0xeaebef),
+            hover: over(hex(0x1f1f1f), dark),
             nav_on: hex(0xd3e3fd),
             nav_on_text: hex(0x041e49),
             compose: hex(0xc2e7ff),
@@ -243,7 +183,7 @@ pub fn pal(dark: bool, theme: &str) -> Pal {
             text: hsl(h, s(0.15), 0.91),
             dim: hsl(h, s(0.10), 0.79),
             faint: hsl(h, s(0.06), 0.57),
-            hover: hsl(h, s(0.22), 0.18),
+            hover: over(hsl(h, s(0.15), 0.91), dark),
             nav_on: hsl(h, s(0.75), 0.25),
             nav_on_text: hsl(h, s(0.9), 0.88),
             compose: hsl(h, s(0.45), 0.24),
@@ -263,7 +203,7 @@ pub fn pal(dark: bool, theme: &str) -> Pal {
             ..base
         };
         if black {
-            return Pal { bg: hex(0x000000), panel: hex(0x000000), row_read: hex(0x000000), row_unread: hex(0x121212), hover: hex(0x1a1a1a), search: hex(0x141414), field: hex(0x141414), compose: hex(0x1e1e1e), line: hex(0x2a2a2a), ..p };
+            return Pal { bg: hex(0x000000), panel: hex(0x000000), row_read: hex(0x000000), row_unread: hex(0x121212), search: hex(0x141414), field: hex(0x141414), compose: hex(0x1e1e1e), line: hex(0x2a2a2a), ..p };
         }
         p
     } else {
@@ -275,7 +215,7 @@ pub fn pal(dark: bool, theme: &str) -> Pal {
             text: hsl(h, s(0.25), 0.12),
             dim: hsl(h, s(0.12), 0.28),
             faint: hsl(h, s(0.08), 0.46),
-            hover: hsl(h, s(0.5), 0.895),
+            hover: over(hsl(h, s(0.25), 0.12), dark),
             nav_on: hsl(h, s(0.85), 0.81),
             nav_on_text: hsl(h, s(0.9), 0.15),
             compose: hsl(h, s(0.9), 0.78),
@@ -311,24 +251,43 @@ pub fn avatar_color(key: &str) -> Color32 {
 /// A label's color, or a neutral chip.
 pub fn label_colors(l: &crate::model::Label, p: &Pal) -> (Color32, Color32) {
     match &l.color {
-        Some((bg, fg)) => (crate::render::parse_color(bg).unwrap_or(p.chip), crate::render::parse_color(fg).unwrap_or(p.text)),
+        Some((bg, fg)) => (crate::css::parse_color(bg).unwrap_or(p.chip), crate::css::parse_color(fg).unwrap_or(p.text)),
         None => (p.chip, p.dim),
     }
 }
 
+/// Gmail's font in a weight. It has one design for small letters and one for large ones.
+pub fn family(weight: u16, size: f32) -> FontFamily {
+    let name = match (weight, size < 17.5) {
+        (..500, true) => return FontFamily::Proportional,
+        (..500, false) => "large",
+        (..600, true) => "medium",
+        (..600, false) => "large-medium",
+        (_, true) => "bold",
+        (_, false) => "large-bold",
+    };
+    FontFamily::Name(name.into())
+}
+
+/// Unread mail, names and headings.
 pub fn bold(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("bold".into()))
+    FontId::new(size, family(700, size))
+}
+
+/// Buttons.
+pub fn medium(size: f32) -> FontId {
+    FontId::new(size, family(500, size))
 }
 
 pub fn font(size: f32) -> FontId {
-    FontId::proportional(size)
+    FontId::new(size, family(400, size))
 }
 
 pub fn icon_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("icons".into()))
 }
 
-fn fonts_dir() -> PathBuf {
+pub fn fonts_dir() -> PathBuf {
     let win = std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(|| "C:\\Windows".into());
     win.join("Fonts")
 }
@@ -341,7 +300,7 @@ fn read_first(names: &[&str]) -> Option<&'static [u8]> {
     names.iter().find_map(|n| map_file(&dir.join(n)))
 }
 
-fn map_file(path: &std::path::Path) -> Option<&'static [u8]> {
+pub fn map_file(path: &std::path::Path) -> Option<&'static [u8]> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, GetFileSizeEx, OPEN_EXISTING};
@@ -364,24 +323,19 @@ fn map_file(path: &std::path::Path) -> Option<&'static [u8]> {
     }
 }
 
-/// Fonts mail commonly names (the family, its file and its bold file).
-pub const MAIL_FONTS: &[(&str, &str, &str)] = &[
-    ("arial", "arial.ttf", "arialbd.ttf"),
-    ("times new roman", "times.ttf", "timesbd.ttf"),
-    ("georgia", "georgia.ttf", "georgiab.ttf"),
-    ("verdana", "verdana.ttf", "verdanab.ttf"),
-    ("tahoma", "tahoma.ttf", "tahomabd.ttf"),
-    ("trebuchet ms", "trebuc.ttf", "trebucbd.ttf"),
-    ("calibri", "calibri.ttf", "calibrib.ttf"),
-];
-
-/// Uses the fonts Windows already has (Segoe UI, Segoe Fluent Icons, Segoe UI Emoji) instead
-/// of bundling any.
+/// Gmail's font and its icons are bundled (see assets/). Letters they don't have come from the
+/// fonts of Windows.
 pub fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::empty();
     let regular = read_first(&["segoeui.ttf", "arial.ttf", "tahoma.ttf"]);
     let semibold = read_first(&["seguisb.ttf", "segoeuib.ttf", "arialbd.ttf"]);
-    let icons = read_first(&["SegoeIcons.ttf", "segmdl2.ttf"]);
+    let icons: Option<&'static [u8]> = Some(include_bytes!("../assets/icons.ttf"));
+    // (one file has every weight, and two designs: for text and for what's large)
+    for (name, design, weight) in [("text", 17.0, 400.0), ("text-medium", 17.0, 500.0), ("text-bold", 17.0, 700.0), ("text-large", 18.0, 400.0), ("text-large-medium", 18.0, 500.0), ("text-large-bold", 18.0, 700.0)] {
+        let mut f = FontData::from_static(include_bytes!("../assets/GoogleSans.ttf"));
+        f.tweak.coords = egui::epaint::text::VariationCoords::new([(b"opsz", design), (b"wght", weight)]);
+        fonts.font_data.insert(name.into(), Arc::new(f));
+    }
     let emoji = read_first(&["seguiemj.ttf"]);
     let symbols = read_first(&["seguisym.ttf"]);
     let extra = read_first(&["Nirmala.ttc", "nirmala.ttf"]);
@@ -390,8 +344,8 @@ pub fn setup_fonts(ctx: &egui::Context) {
     let korean = read_first(&["malgun.ttf"]);
     let thai = read_first(&["LeelawUI.ttf", "leelawui.ttf"]);
 
-    let mut prop = vec![];
-    let mut boldf = vec![];
+    let mut prop = vec!["text".to_string()];
+    let mut boldf = vec!["text-bold".to_string()];
     if let Some(b) = regular {
         fonts.font_data.insert("ui".into(), Arc::new(FontData::from_static(b)));
         prop.push("ui".to_string());
@@ -400,7 +354,7 @@ pub fn setup_fonts(ctx: &egui::Context) {
         fonts.font_data.insert("ui-bold".into(), Arc::new(FontData::from_static(b)));
         boldf.push("ui-bold".to_string());
     } else {
-        boldf.extend(prop.clone());
+        boldf.push("ui".into());
     }
     let mut iconf = vec![];
     for (name, data) in [("icons", icons), ("emoji", emoji), ("symbols", symbols), ("extra", extra), ("cjk", cjk), ("korean", korean), ("thai", thai)] {
@@ -422,23 +376,33 @@ pub fn setup_fonts(ctx: &egui::Context) {
     }
     mono.extend(prop.iter().filter(|n| n.as_str() != "icons").cloned());
     fonts.families.insert(FontFamily::Monospace, mono);
-    // the fonts mail asks for by name
-    for (name, files, bold_files) in MAIL_FONTS {
-        for (kind, file, rest) in [("", files, &prop), (" bold", bold_files, &boldf)] {
-            let key = format!("{name}{kind}");
-            let mut fam = rest.clone();
-            if let Some(b) = read_first(&[file]) {
-                fonts.font_data.insert(key.clone(), Arc::new(FontData::from_static(b)));
-                fam.insert(0, key.clone());
-            }
-            fonts.families.insert(FontFamily::Name(key.into()), fam);
-        }
+    for (name, first, rest) in [("medium", "text-medium", &boldf), ("large", "text-large", &prop), ("large-medium", "text-large-medium", &boldf), ("large-bold", "text-large-bold", &boldf)] {
+        let fam = std::iter::once(first.to_string()).chain(rest[1..].iter().cloned()).collect();
+        fonts.families.insert(FontFamily::Name(name.into()), fam);
     }
     fonts.families.insert(FontFamily::Name("bold".into()), boldf);
     fonts.families.insert(FontFamily::Name("icons".into()), iconf);
+    let own = fonts.families.iter().map(|(f, names)| (f.clone(), names.iter().filter_map(|n| Some((n.clone(), fonts.font_data.get(n)?.clone()))).collect())).collect();
     ctx.set_fonts(fonts);
+    crate::fonts::setup(ctx, || own);
 }
 
+/// Room on either side of a menu's rows: egui's menu style leaves the text against the edge.
+pub fn menu_pad(ui: &mut egui::Ui) {
+    ui.spacing_mut().button_padding.x = 10.0;
+}
+
+/// What's written in or chosen from has a thin line around it, as on Gmail's pages: a white box on
+/// a white page can't be seen without one.
+pub fn framed(v: &mut egui::Visuals) {
+    let w = &mut v.widgets;
+    let line = Stroke::new(1.0, mix(w.noninteractive.bg_stroke.color, w.inactive.fg_stroke.color, 0.35));
+    for x in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+        x.bg_stroke = line;
+        x.corner_radius = CornerRadius::same(4);
+        x.expansion = 0.0;
+    }
+}
 
 pub fn setup_style(ctx: &egui::Context, colors: &str) {
     for theme in [Theme::Light, Theme::Dark] {
@@ -457,7 +421,7 @@ pub fn setup_style(ctx: &egui::Context, colors: &str) {
             s.spacing.interact_size.y = 30.0;
             s.spacing.scroll = egui::style::ScrollStyle::floating();
             s.spacing.scroll.bar_width = 8.0;
-            s.spacing.menu_margin = egui::Margin::symmetric(0, 8);
+            s.spacing.menu_margin = egui::Margin::symmetric(6, 8);
             s.interaction.selectable_labels = true;
             let v = &mut s.visuals;
             v.dark_mode = p.dark;
@@ -468,7 +432,8 @@ pub fn setup_style(ctx: &egui::Context, colors: &str) {
             v.hyperlink_color = p.link;
             v.selection.bg_fill = if p.dark { mix(p.panel, p.accent, 0.35) } else { mix(p.panel, p.accent, 0.25) };
             v.selection.stroke = Stroke::new(1.0, p.accent);
-            v.text_cursor.stroke = Stroke::new(2.0, p.text);
+            // (as thin as a browser's)
+            v.text_cursor.stroke = Stroke::new(1.0, p.text);
             v.window_corner_radius = CornerRadius::same(16);
             v.menu_corner_radius = CornerRadius::same(8);
             v.window_stroke = Stroke::NONE;

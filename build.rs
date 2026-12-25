@@ -1,6 +1,6 @@
 //! Embeds the app icon in gmail-rs.exe (shown by Explorer, the taskbar and shortcuts).
 //! The icon is drawn by `src/icon.rs`, packed into a Windows `.res` file here and passed to the
-//! linker, so no image files, `rc.exe` or extra crates are needed.
+//! linker, so no image files, `rc.exe` or extra crates are needed. Also sets the stack's size.
 
 #[allow(dead_code)]
 #[path = "src/icon.rs"]
@@ -84,4 +84,8 @@ fn main() {
     let path = std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("icon.res");
     std::fs::write(&path, res).unwrap();
     println!("cargo:rustc-link-arg-bins={}", path.display());
+    // things in things in things: a long conversation can have hundreds of levels, and the window
+    // lays them out on the main thread, whose stack is just 1 MB otherwise (this is only the
+    // limit: memory is taken as it's needed)
+    println!("cargo:rustc-link-arg-bins=/STACK:{}", 64 << 20);
 }

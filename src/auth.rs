@@ -14,12 +14,23 @@ use std::time::{Duration, Instant};
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 /// Full Gmail access (reading, sending, labels, and emptying Trash and Spam, which the narrower
-/// gmail.modify scope can't do), plus who the account is.
-const SCOPE: &str = "https://mail.google.com/ openid email profile";
+/// gmail.modify scope can't do), changing filters and the vacation responder (which even full
+/// access doesn't cover), the events in Google Calendar (answering invitations, and what else is
+/// on that day), plus who the account is.
+const SCOPE: &str = "https://mail.google.com/ https://www.googleapis.com/auth/gmail.settings.basic https://www.googleapis.com/auth/calendar.events openid email profile";
 const KEYRING_SERVICE: &str = "gmail-rs";
 
 /// Error text used when the refresh token is no longer valid; the UI returns to the sign-in screen.
 pub const REAUTH: &str = "Your Google sign-in has expired. Please sign in again.";
+/// The user gave up signing in, or began anew.
+pub const CANCELLED: &str = "Sign-in cancelled.";
+/// Google's page has a box for each permission, and the one for the mail wasn't ticked.
+pub const NO_MAIL: &str = "gmail-rs wasn't allowed to read and send mail. Please sign in again, and tick the box for Gmail on Google's page.";
+/// A filter or vacation change needs a permission accounts signed in before 0.4 didn't give.
+pub const MORE_ACCESS: &str = "gmail-rs needs one more permission to change Gmail settings (filters, vacation responder) for this account. Sign in to it again to allow it.";
+/// ... and so does looking into Google Calendar.
+pub const CALENDAR_ACCESS: &str = "gmail-rs needs one more permission to use this account's Google Calendar.";
+pub const CALENDAR_OFF: &str = "The Google Calendar API isn't enabled for your Google Cloud project.";
 
 pub fn agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
@@ -85,18 +96,34 @@ fn dec(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Tests don't put anything into the real Credential Manager, or take it out there.
+#[cfg(test)]
+static TOKENS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(vec![]);
+
 /// The refresh token of one account (Credential Manager, keyed by the address).
 pub fn stored_refresh_token(email: &str) -> Option<String> {
+    #[cfg(test)]
+    if let Some(t) = TOKENS.lock().unwrap().iter().find(|t| t.0 == email) {
+        return Some(t.1.clone());
+    }
     keyring::Entry::new(KEYRING_SERVICE, email).ok()?.get_password().ok().filter(|s| !s.is_empty())
 }
 
 pub fn store_refresh_token(email: &str, token: &str) -> Result<(), String> {
-    keyring::Entry::new(KEYRING_SERVICE, email)
-        .and_then(|e| e.set_password(token))
-        .map_err(|e| format!("Could not save credentials: {e}"))
+    #[cfg(test)]
+    if true {
+        clear_refresh_token(email);
+        TOKENS.lock().unwrap().push((email.into(), token.into()));
+        return Ok(());
+    }
+    keyring::Entry::new(KEYRING_SERVICE, email).and_then(|e| e.set_password(token)).map_err(|e| format!("Windows didn't keep the sign-in: {e}"))
 }
 
 pub fn clear_refresh_token(email: &str) {
+    #[cfg(test)]
+    if true {
+        return TOKENS.lock().unwrap().retain(|t| t.0 != email);
+    }
     if let Ok(e) = keyring::Entry::new(KEYRING_SERVICE, email) {
         let _ = e.delete_credential();
     }
@@ -110,17 +137,39 @@ pub struct Grant {
 
 const DONE_PAGE: &str = "<!doctype html><meta charset=utf-8><title>Signed in</title>\
 <body style=\"font-family:Segoe UI,sans-serif;display:flex;align-items:center;justify-content:center;height:90vh;color:#3c4043\">\
-<div style=\"text-align:center\"><h2 style=\"font-weight:500\">You're signed in</h2><p>You can close this tab and return to Gmail.</p></div>";
+<div style=\"text-align:center\"><h2 style=\"font-weight:500\">You're signed in</h2><p>You can close this tab and go back to gmail-rs.</p></div>";
 
 const FAIL_PAGE: &str = "<!doctype html><meta charset=utf-8><title>Sign-in failed</title>\
 <body style=\"font-family:Segoe UI,sans-serif;display:flex;align-items:center;justify-content:center;height:90vh;color:#3c4043\">\
-<div style=\"text-align:center\"><h2 style=\"font-weight:500\">Sign-in didn't complete</h2><p>Return to Gmail and try again.</p></div>";
+<div style=\"text-align:center\"><h2 style=\"font-weight:500\">Sign-in didn't complete</h2><p>Go back to gmail-rs and try again.</p></div>";
+
+/// Where one of Google's servers is.
+fn at(client: &ClientCreds, url: &str) -> String {
+    match &client.host {
+        Some(h) => url.replacen("https:/", h, 1),
+        None => url.into(),
+    }
+}
+
+/// A connection that's gone for a moment isn't the end of it.
+fn patient<T>(f: impl Fn() -> Result<T, String>) -> Result<T, String> {
+    let mut tries = 0;
+    loop {
+        match f() {
+            Err(e) if e.starts_with("Network error") && tries < 3 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(500 * tries));
+            }
+            r => return r,
+        }
+    }
+}
 
 /// Runs the full interactive sign-in. Blocks until the browser redirects back, the user
 /// cancels, or 10 minutes pass. Call from a background thread.
 pub fn sign_in(client: &ClientCreds, cancel: &AtomicBool, hint: Option<&str>) -> Result<Grant, String> {
     let listener =
-        TcpListener::bind(("127.0.0.1", 0)).map_err(|e| format!("Could not open port: {e}"))?;
+        TcpListener::bind(("127.0.0.1", 0)).map_err(|e| format!("Google's page has no way back to gmail-rs: {e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let redirect = format!("http://127.0.0.1:{port}");
 
@@ -129,26 +178,28 @@ pub fn sign_in(client: &ClientCreds, cancel: &AtomicBool, hint: Option<&str>) ->
     let state = random_b64(16);
 
     let url = format!(
-        "{AUTH_URL}?client_id={}&redirect_uri={}&response_type=code&scope={}&code_challenge={}\
+        "{}?client_id={}&redirect_uri={}&response_type=code&scope={}&code_challenge={}\
          &code_challenge_method=S256&state={}&access_type=offline&prompt={}&include_granted_scopes=true{}",
+        at(client, AUTH_URL),
         enc(&client.id),
         enc(&redirect),
         enc(SCOPE),
         challenge,
         state,
-        enc("select_account consent"),
+        // (which account it's to be is known: Google doesn't have to ask)
+        enc(if hint.is_some() { "consent" } else { "select_account consent" }),
         hint.map(|h| format!("&login_hint={}", enc(h))).unwrap_or_default()
     );
-    open::that_detached(&url).map_err(|e| format!("Could not open your browser: {e}"))?;
+    crate::sys::try_launch(&url).map_err(|e| format!("Your browser didn't open: {e}"))?;
 
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let deadline = Instant::now() + Duration::from_secs(600);
     loop {
         if cancel.load(Ordering::Relaxed) {
-            return Err("Sign-in cancelled.".into());
+            return Err(CANCELLED.into());
         }
         if Instant::now() > deadline {
-            return Err("Sign-in timed out.".into());
+            return Err("Google's page wasn't finished within 10 minutes.".into());
         }
         let mut stream = match listener.accept() {
             Ok((s, _)) => s,
@@ -204,16 +255,16 @@ pub fn sign_in(client: &ClientCreds, cancel: &AtomicBool, hint: Option<&str>) ->
 
         if let Some(err) = params.get("error") {
             return Err(if err == "access_denied" {
-                "Access was denied in the browser.".into()
+                "Access was denied on Google's page.".into()
             } else {
-                format!("Google returned an error: {err}")
+                format!("Google's answer was: {err}")
             });
         }
         if params.get("state") != Some(&state) {
-            return Err("Sign-in response did not match (state mismatch). Try again.".into());
+            return Err("That answer wasn't for this sign-in. Please try again.".into());
         }
         let code = &params["code"];
-        return exchange_code(client, code, &verifier, &redirect);
+        return patient(|| exchange_code(client, code, &verifier, &redirect));
     }
 }
 
@@ -222,20 +273,22 @@ struct TokenResp {
     access_token: Option<String>,
     expires_in: Option<u64>,
     refresh_token: Option<String>,
+    scope: Option<String>,
     error: Option<String>,
     error_description: Option<String>,
 }
 
-fn post_token(form: &[(&str, &str)]) -> Result<TokenResp, String> {
+fn post_token(client: &ClientCreds, form: &[(&str, &str)]) -> Result<TokenResp, String> {
     let mut resp = agent()
-        .post(TOKEN_URL)
+        .post(at(client, TOKEN_URL))
         .send_form(form.iter().copied())
         .map_err(|e| format!("Network error: {e}"))?;
     let body = resp
         .body_mut()
         .read_to_string()
         .map_err(|e| format!("Network error: {e}"))?;
-    serde_json::from_str(&body).map_err(|_| format!("Unexpected response from Google: {body}"))
+    // (a hotel's sign-in page, say, instead of Google: as good as offline)
+    serde_json::from_str(&body).map_err(|_| "Network error: that wasn't Google answering".to_string())
 }
 
 fn exchange_code(
@@ -244,7 +297,7 @@ fn exchange_code(
     verifier: &str,
     redirect: &str,
 ) -> Result<Grant, String> {
-    let r = post_token(&[
+    let r = post_token(client, &[
         ("code", code),
         ("client_id", &client.id),
         ("client_secret", &client.secret),
@@ -253,10 +306,10 @@ fn exchange_code(
         ("code_verifier", verifier),
     ])?;
     if let Some(e) = r.error {
-        return Err(format!(
-            "Token exchange failed: {e} {}",
-            r.error_description.unwrap_or_default()
-        ));
+        return Err(format!("Google didn't finish the sign-in ({e}: {}). Please try again.", r.error_description.unwrap_or_default()));
+    }
+    if r.scope.as_ref().is_some_and(|s| !s.split_whitespace().any(|x| x == "https://mail.google.com/")) {
+        return Err(NO_MAIL.into());
     }
     let refresh = r
         .refresh_token
@@ -270,7 +323,7 @@ fn exchange_code(
 
 /// Returns (access_token, expires_in_secs).
 pub fn refresh_access(client: &ClientCreds, refresh: &str) -> Result<(String, u64), String> {
-    let r = post_token(&[
+    let r = post_token(client, &[
         ("client_id", &client.id),
         ("client_secret", &client.secret),
         ("refresh_token", refresh),
@@ -280,10 +333,8 @@ pub fn refresh_access(client: &ClientCreds, refresh: &str) -> Result<(String, u6
         if e == "invalid_grant" || e == "unauthorized_client" || e == "invalid_client" {
             return Err(REAUTH.into());
         }
-        return Err(format!(
-            "Token refresh failed: {e} {}",
-            r.error_description.unwrap_or_default()
-        ));
+        // ("internal_failure" and the like: passes)
+        return Err(format!("503 Google can't sign in right now: {e} {}", r.error_description.unwrap_or_default()));
     }
     Ok((
         r.access_token.ok_or("No access token in response")?,
@@ -291,10 +342,18 @@ pub fn refresh_access(client: &ClientCreds, refresh: &str) -> Result<(String, u6
     ))
 }
 
+/// What an access token is good for.
+#[cfg(test)]
+pub fn scopes(access: &str) -> String {
+    let answer = agent().get(format!("https://oauth2.googleapis.com/tokeninfo?access_token={}", enc(access))).call().ok().and_then(|mut r| r.body_mut().read_to_string().ok()).unwrap_or_default();
+    let v: serde_json::Value = serde_json::from_str(&answer).unwrap_or_default();
+    v["scope"].as_str().unwrap_or("").to_string()
+}
+
 /// Best-effort revoke on sign-out.
-pub fn revoke(token: &str) {
+pub fn revoke(client: &ClientCreds, token: &str) {
     let _ = agent()
-        .post("https://oauth2.googleapis.com/revoke")
+        .post(at(client, "https://oauth2.googleapis.com/revoke"))
         .send_form([("token", token)]);
 }
 
@@ -309,14 +368,18 @@ pub struct UserInfo {
 }
 
 /// Who signed in: address, name and profile picture.
-pub fn user_info(access: &str) -> Result<UserInfo, String> {
+pub fn user_info(client: &ClientCreds, access: &str) -> Result<UserInfo, String> {
+    patient(|| who(client, access))
+}
+
+fn who(client: &ClientCreds, access: &str) -> Result<UserInfo, String> {
     let mut resp = agent()
-        .get("https://openidconnect.googleapis.com/v1/userinfo")
+        .get(at(client, "https://openidconnect.googleapis.com/v1/userinfo"))
         .header("Authorization", &format!("Bearer {access}"))
         .call()
         .map_err(|e| format!("Network error: {e}"))?;
     let body = resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
-    let u: UserInfo = serde_json::from_str(&body).map_err(|_| format!("Unexpected response from Google: {body}"))?;
+    let u: UserInfo = serde_json::from_str(&body).map_err(|_| "Network error: that wasn't Google answering".to_string())?;
     if u.email.is_empty() {
         return Err("Google didn't say which account signed in.".into());
     }

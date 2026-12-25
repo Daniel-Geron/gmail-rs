@@ -166,6 +166,11 @@ fn wide(s: &str) -> Vec<u16> {
 
 /// Play a sound now (async). Also used by the ▶ preview in Settings, so Windows sounds play too.
 pub fn play(id: &str) {
+    #[cfg(test)]
+    crate::sys::LAUNCHED.lock().unwrap().push(format!("sound {id}"));
+    if crate::sys::headless() {
+        return;
+    }
     use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_FILENAME, SND_MEMORY, SND_NODEFAULT};
     unsafe {
         if let Some(w) = id.strip_prefix("win:") {

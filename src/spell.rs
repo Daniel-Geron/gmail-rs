@@ -169,9 +169,9 @@ fn words(text: &str) -> Vec<(usize, usize)> {
     out
 }
 
-/// Misspelled words in the first `limit` characters of `text`, as char ranges. The word the
-/// cursor is in (still being typed) isn't marked.
-pub fn misspelled(text: &str, limit: usize, cursor: Option<usize>) -> Vec<(usize, usize)> {
+/// Misspelled words in these parts of `text`, as char ranges. The word the cursor is in (still
+/// being typed) isn't marked.
+pub fn misspelled(text: &str, parts: &[(usize, usize)], cursor: Option<usize>) -> Vec<(usize, usize)> {
     let ws = words(text);
     let c: Vec<char> = text.chars().collect();
     with(|s| {
@@ -179,7 +179,7 @@ pub fn misspelled(text: &str, limit: usize, cursor: Option<usize>) -> Vec<(usize
             return vec![];
         }
         ws.into_iter()
-            .filter(|&(a, b)| b <= limit && !cursor.is_some_and(|k| (a..=b).contains(&k)))
+            .filter(|&(a, b)| parts.iter().any(|p| p.0 <= a && b <= p.1) && !cursor.is_some_and(|k| (a..=b).contains(&k)))
             .filter(|&(a, b)| {
                 let w: String = c[a..b].iter().collect();
                 !s.right(&w)
@@ -246,11 +246,13 @@ mod tests {
             return;
         }
         let t = "This sentense has a typo";
-        let bad = misspelled(t, usize::MAX, None);
+        let bad = misspelled(t, &[(0, usize::MAX)], None);
         let w: Vec<String> = bad.iter().map(|&(a, b)| t.chars().skip(a).take(b - a).collect()).collect();
         assert_eq!(w, vec!["sentense"]);
         // not while it's being typed
-        assert!(misspelled("a sentense", usize::MAX, Some(10)).is_empty());
+        assert!(misspelled("a sentense", &[(0, usize::MAX)], Some(10)).is_empty());
+        // only what's asked about
+        assert_eq!(misspelled("sentense wrold sentense", &[(0, 3), (9, 14)], None), [(9, 14)]);
         assert!(suggestions("sentense").iter().any(|s| s == "sentence"));
         eprintln!("hebrew: {}", with(|s| s.he.is_some()));
     }

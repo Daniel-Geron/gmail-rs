@@ -7,14 +7,14 @@ use crate::model::*;
 
 pub fn accounts() -> Vec<AccountInfo> {
     vec![
-        AccountInfo { email: "alex.morgan@gmail.com".into(), name: "Alex Morgan".into(), picture: String::new() },
-        AccountInfo { email: "alex@northwind.dev".into(), name: "Alex Morgan".into(), picture: String::new() },
+        AccountInfo { email: "alex.morgan@gmail.com".into(), name: "Alex Morgan".into(), ..Default::default() },
+        AccountInfo { email: "alex@northwind.dev".into(), name: "Alex Morgan".into(), ..Default::default() },
         // a Hebrew account, for checking right-to-left and mixed text everywhere
-        AccountInfo { email: "yotam.cohen@gmail.com".into(), name: "יותם כהן".into(), picture: String::new() },
+        AccountInfo { email: "yotam.cohen@gmail.com".into(), name: "יותם כהן".into(), ..Default::default() },
     ]
     .into_iter()
     // GMAIL_DEMO_ACCOUNTS=10 adds more, for checking the account bar and switcher with many
-    .chain(EXTRA.iter().take(std::env::var("GMAIL_DEMO_ACCOUNTS").ok().and_then(|n| n.parse::<usize>().ok()).unwrap_or(0).saturating_sub(3)).map(|(e, n)| AccountInfo { email: e.to_string(), name: n.to_string(), picture: String::new() }))
+    .chain(EXTRA.iter().take(std::env::var("GMAIL_DEMO_ACCOUNTS").ok().and_then(|n| n.parse::<usize>().ok()).unwrap_or(0).saturating_sub(3)).map(|(e, n)| AccountInfo { email: e.to_string(), name: n.to_string(), ..Default::default() }))
     .collect()
 }
 
@@ -40,6 +40,7 @@ fn label(id: &str, name: &str, system: bool, unread: u32, total: u32, color: Opt
         messages_total: total,
         color: color.map(|(a, b)| (a.into(), b.into())),
         list_visibility: "labelShow".into(),
+        not_on_rows: false,
     }
 }
 
@@ -136,7 +137,7 @@ fn summary(i: usize, t: &T, prefix: &str, me: (&'static str, &'static str)) -> T
         if k + 1 < t.count {
             labels.retain(|l| l != UNREAD);
         }
-        messages.push(MsgMeta { id: format!("{prefix}m{i}_{k}"), from_name: name.into(), from_email: email.into(), to: String::new(), date: date - (t.count - 1 - k) as i64 * 3_600_000, labels });
+        messages.push(MsgMeta { id: format!("{prefix}m{i}_{k}"), from_name: name.into(), from_email: email.into(), to: String::new(), date: date - (t.count - 1 - k) as i64 * 3_600_000, labels, file: t.attach && k + 1 == t.count, snippet: String::new() });
     }
     ThreadSummary { id: format!("{prefix}t{i}"), history_id: 1, snippet: t.snippet.into(), subject: t.subject.into(), messages, attachment: t.attach }
 }
@@ -169,7 +170,9 @@ fn all(acct: usize) -> Vec<ThreadSummary> {
 pub fn threads(acct: usize, folder: &Folder, tabs: bool) -> Vec<ThreadSummary> {
     let (labels, q) = folder.query(tabs);
     let mut v: Vec<ThreadSummary> = all(acct).into_iter().filter(|t| labels.iter().all(|l| t.has(l))).collect();
-    if !q.is_empty() {
+    if *folder == Folder::Inbox {
+        v.retain(|t| !tabs || ![CAT_PROMOTIONS, CAT_SOCIAL, CAT_UPDATES].iter().any(|c| t.has(c)));
+    } else if !q.is_empty() {
         let q = q.to_lowercase();
         v.retain(|t| t.subject.to_lowercase().contains(&q) || t.snippet.to_lowercase().contains(&q) || t.messages.iter().any(|m| m.from_name.to_lowercase().contains(&q)));
     }
@@ -205,6 +208,65 @@ const NEWSLETTER: &str = r##"<html><head><style>.hide{display:none}.btn{backgrou
 <tr><td style="font-size:12px;color:#80868b" align="center">You're getting this because you signed up at example.com.<br><a href="https://example.com/unsub" style="color:#80868b">Unsubscribe</a> · <a href="https://example.com/prefs" style="color:#80868b">Preferences</a></td></tr>
 </table></td></tr></table></body></html>"##;
 
+/// One of the demo's mails as it would have come.
+pub fn raw(m: &Message) -> Vec<u8> {
+    let to = m.to.iter().map(|x| x.full()).collect::<Vec<_>>().join(", ");
+    let text = m.text.as_ref().unwrap_or(&m.snippet);
+    format!("Message-ID: <{}@example.com>\r\nDate: {}\r\nFrom: {}\r\nTo: {to}\r\nSubject: {}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n{text}\r\n", m.id, local(m.date).to_rfc2822(), m.from.full(), m.subject).into_bytes()
+}
+
+/// The demo's attachments: a PDF and a photo to look at in the viewer.
+pub fn file(name: &str) -> Option<Vec<u8>> {
+    let low = name.to_lowercase();
+    if low.ends_with(".pdf") {
+        return Some(crate::pdf::sample(&[
+            &["Weekend hike itinerary", "Saturday", "7:30   Meet at the Ridgeline trailhead parking", "8:00   Start up the north loop (6.2 mi)", "11:30  Lunch at Eagle Point", "14:00  Back at the cars", "", "Bring: water (2 L), snacks, layers, sunscreen"],
+            &["Map and notes", "The north loop is steep for the first mile.", "Parking fills up by 8:30, so carpool if you can.", "Rain plan: the lake trail instead (flat, 4 mi)."],
+        ]));
+    }
+    if !(low.ends_with(".jpg") || low.ends_with(".jpeg") || low.ends_with(".png")) {
+        return None;
+    }
+    // a made-up landscape: sky, sun, two ridges and a lake
+    let (w, h) = (960u32, 640u32);
+    let img = image::RgbImage::from_fn(w, h, |x, y| {
+        let (fx, fy) = (x as f32 / w as f32, y as f32 / h as f32);
+        let ridge1 = 0.52 - 0.10 * (fx * 7.0).sin() - 0.05 * (fx * 17.0 + 1.0).sin();
+        let ridge2 = 0.62 - 0.06 * (fx * 5.0 + 2.0).sin() - 0.03 * (fx * 23.0).sin();
+        let sun = ((fx - 0.72) * 1.5).hypot(fy - 0.25) < 0.07;
+        let c = if fy > 0.74 {
+            let t = (fy - 0.74) / 0.26;
+            [(40.0 + 30.0 * t) as u8, (110.0 - 20.0 * t) as u8, (150.0 - 30.0 * t) as u8]
+        } else if fy > ridge2 {
+            [46, 94, 62]
+        } else if fy > ridge1 {
+            [92, 120, 150]
+        } else if sun {
+            [255, 236, 170]
+        } else {
+            let t = fy / 0.6;
+            [(120.0 + 110.0 * t) as u8, (170.0 + 60.0 * t) as u8, (235.0 - 10.0 * t) as u8]
+        };
+        image::Rgb(c)
+    });
+    let mut out = std::io::Cursor::new(vec![]);
+    image::DynamicImage::ImageRgb8(img).write_to(&mut out, image::ImageFormat::Png).ok()?;
+    Some(out.into_inner())
+}
+
+/// What else is in the demo's calendars. (One of the accounts doesn't show its own.)
+pub fn agenda(acct: usize, mine: Option<crate::ics::Answer>) -> Option<crate::invite::Agenda> {
+    let others = [("9:30 AM – 10:00 AM", "Team standup"), ("1:00 PM – 2:00 PM", "Lunch with Noa")];
+    let others = others.iter().map(|o| (o.0.to_string(), o.1.to_string())).take(if acct == 0 { 2 } else { 0 }).collect();
+    (acct != 1).then(|| crate::invite::Agenda { page: Some("https://calendar.google.com/calendar/r".into()), mine, own: false, others })
+}
+
+/// An invitation for tomorrow, the way Google Calendar sends them.
+pub fn invitation(from: &Address, me: &str, title: &str) -> String {
+    let d = (chrono::Local::now().date_naive() + chrono::Duration::days(1)).format("%Y%m%d");
+    format!("BEGIN:VCALENDAR\nVERSION:2.0\nMETHOD:REQUEST\nBEGIN:VEVENT\nDTSTART:{d}T171500\nDTEND:{d}T180000\nORGANIZER;CN={}:mailto:{}\nUID:demo-{}@example.com\nATTENDEE;PARTSTAT=ACCEPTED;CN={0}:mailto:{1}\nATTENDEE;PARTSTAT=NEEDS-ACTION;CN=Alex Morgan:mailto:{me}\nATTENDEE;PARTSTAT=ACCEPTED;CN=Noa Bar:mailto:noa.bar@example.com\nX-GOOGLE-CONFERENCE:https://meet.example.com/abc-defg-hij\nLOCATION:12 Oak Street\\, Springfield\nSEQUENCE:0\nSUMMARY:{title}\nEND:VEVENT\nEND:VCALENDAR\n", from.name, from.email, from.email.len())
+}
+
 pub fn thread(acct: usize, id: &str) -> Option<Thread> {
     let s = all(acct).into_iter().find(|t| t.id == id)?;
     let me = ["alex.morgan@gmail.com", "alex@northwind.dev", "yotam.cohen@gmail.com"][acct.min(2)];
@@ -236,8 +298,11 @@ pub fn thread(acct: usize, id: &str) -> Option<Thread> {
         let mut attachments = vec![];
         if s.attachment && k + 1 == n {
             let heb = acct == 2;
-            attachments.push(Attachment { id: "a1".into(), filename: if heb { "מצגת Q3 - סופי.pdf".into() } else { "itinerary.pdf".into() }, mime: "application/pdf".into(), size: 184_000, content_id: None, inline: false, data: None });
-            attachments.push(Attachment { id: "a2".into(), filename: "photo.jpg".into(), mime: "image/jpeg".into(), size: 2_400_000, content_id: None, inline: false, data: None });
+            attachments.push(Attachment { id: "a1".into(), filename: if heb { "מצגת Q3 - סופי.pdf".into() } else { "itinerary.pdf".into() }, mime: "application/pdf".into(), size: 184_000, content_id: None, inline: false, data: None, charset: String::new() });
+            attachments.push(Attachment { id: "a2".into(), filename: "photo.jpg".into(), mime: "image/jpeg".into(), size: 2_400_000, content_id: None, inline: false, data: None, charset: String::new() });
+        }
+        if id == "pt8" && k == 0 || matches!(id, "wt2" | "ht0") && k + 1 == n {
+            attachments.push(Attachment { id: "a3".into(), filename: "invite.ics".into(), mime: "application/ics".into(), size: 1_200, ..Default::default() });
         }
         messages.push(Message {
             id: m.id.clone(),
@@ -251,13 +316,39 @@ pub fn thread(acct: usize, id: &str) -> Option<Thread> {
             message_id: format!("<{}@demo>", m.id),
             html,
             text,
+            calendar: match id {
+                "pt8" if k == 0 => Some("Coffee with Priya"),
+                "wt2" if k + 1 == n => Some("Offsite planning"),
+                "ht0" if k + 1 == n => Some("פגישה עם Dan"),
+                _ => None,
+            }
+            .map(|title| invitation(&Address { name: m.from_name.clone(), email: m.from_email.clone() }, me, title)),
             attachments,
             mailed_by: m.from_email.split('@').nth(1).unwrap_or("").into(),
+            signed_by: m.from_email.split('@').nth(1).unwrap_or("").into(),
+            encrypted: Some(id != "pt11"),
             // the newsletter takes one-click unsubscribes
             unsubscribe: (id == "rt0").then(|| "https://example.com/unsub".to_string()),
             one_click: id == "rt0",
             ..Default::default()
         });
     }
-    Some(Thread { id: s.id.clone(), subject: s.subject.clone(), messages })
+    // Maya reacted to Alex's answer with an emoji (Gmail's reactions are mails of their own)
+    if id == "pt0" && messages.len() == 3 {
+        let to = messages[1].clone();
+        messages.push(Message {
+            id: "pm0_r".into(),
+            thread_id: s.id.clone(),
+            from: messages[0].from.clone(),
+            to: vec![Address { name: String::new(), email: me.into() }],
+            subject: format!("Re: {}", s.subject),
+            date: to.date + 600_000,
+            snippet: "👍".into(),
+            text: Some("👍".into()),
+            reaction: Some("👍".into()),
+            in_reply_to: to.message_id.clone(),
+            ..Default::default()
+        });
+    }
+    Some(Thread { id: s.id.clone(), subject: s.subject.clone(), messages, ..Default::default() })
 }

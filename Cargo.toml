@@ -1,6 +1,6 @@
 [package]
 name = "gmail-rs"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "A lightweight native Windows client for Gmail, with several accounts and background notifications. No Electron, no browser engine."
 license = "MIT"
@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 # GUI: immediate-mode egui, rendered on the CPU into a plain Win32 window (winit + softbuffer/GDI),
-# the same recipe as gcal-rs / youtube-rs. No webview, no GPU driver, no bundled fonts.
+# the same recipe as gcal-rs / youtube-rs. No webview, no GPU driver.
 egui = { version = "0.38", default-features = false }
 epaint = { version = "0.38", default-features = false, features = ["color_fonts"] }
 egui-winit = { version = "0.38", default-features = false, features = ["clipboard", "links"] }
@@ -28,13 +28,18 @@ base64 = "0.22"
 getrandom = "0.3"
 open = "5"
 unicode-bidi = "0.3"
+# Which letters a font has, and where one ends (egui uses both already).
+skrifa = { version = "0.49", default-features = false, features = ["std"] }
+unicode-segmentation = "1.14"
+# Which emoji need a sign after them to be shown in color (the text shaper uses it already).
+unicode-properties = "0.1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "ico"] }
 encoding_rs = "0.8"
 # reading text for "Paste" in the right-click menu, and copying codes from notifications
 # (already used by egui-winit)
 arboard = { version = "3.7", default-features = false }
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_System_Registry", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_Graphics_Gdi", "Win32_Security", "Win32_UI_Controls_Dialogs", "Win32_Graphics_Dwm", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_Storage_FileSystem", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_ProcessStatus", "Win32_System_Com", "Win32_Media_Audio"] }
-windows = { version = "0.62", default-features = false, features = ["std", "Data_Xml_Dom", "UI_Notifications", "Foundation", "Win32_Globalization", "Win32_System_Com"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_System_Registry", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_Graphics_Gdi", "Win32_Security", "Win32_UI_Controls_Dialogs", "Win32_Graphics_Dwm", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_Storage_FileSystem", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Time", "Win32_System_ProcessStatus", "Win32_System_Com", "Win32_Media_Audio"] }
+windows = { version = "0.62", default-features = false, features = ["std", "Data_Xml_Dom", "Data_Pdf", "Storage_Streams", "UI_Notifications", "Foundation", "Win32_Foundation", "Win32_Globalization", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common"] }
 
 [profile.release]
 opt-level = 3

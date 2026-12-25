@@ -6,6 +6,7 @@
 fn fetch_mails() {
     let Ok(dir) = std::env::var("GM_MAILS") else { return };
     let dir = std::path::PathBuf::from(dir);
+    crate::config::follow_env();
     let s = crate::config::Settings::load();
     let per: u32 = std::env::var("GM_MAILS_EACH").ok().and_then(|n| n.parse().ok()).unwrap_or(8);
     std::thread::scope(|sc| {
@@ -46,10 +47,10 @@ pub fn draw(html: &str, text: bool, w: f32, dark: bool, images: bool) -> image::
     ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
     let pal = crate::theme::pal(dark, "");
     let mut body = if text {
-        crate::layout::Body::new(crate::render::plain(html, true), false)
+        crate::layout::Body::new(crate::render::plain(html, None), false)
     } else {
         let doc = crate::html::parse(html);
-        let mut c = crate::render::Compiler::new(&doc.css, true);
+        let mut c = crate::render::Compiler::new(&doc.css, None);
         let b = c.compile(&doc.root);
         crate::layout::Body::new(b, c.remote_images)
     };
@@ -88,7 +89,7 @@ pub fn draw(html: &str, text: bool, w: f32, dark: bool, images: bool) -> image::
         let prims = ctx.tessellate(out.shapes, 1.0);
         let (wi, hi) = (w as usize, h as usize);
         let mut buf = vec![0u32; wi * hi];
-        crate::raster::paint_frame(&mut buf, wi, hi, 0xffffff, &tex, &prims, 1.0);
+        crate::raster::paint_frame(&mut buf, wi, hi, 0xffffff, &mut tex, &prims, 1.0);
         return image::RgbImage::from_fn(wi as u32, hi as u32, |x, y| {
             let p = buf[y as usize * wi + x as usize];
             image::Rgb([(p >> 16) as u8, (p >> 8) as u8, p as u8])
@@ -152,6 +153,7 @@ fn ui_shots() {
         std::env::set_var("USERPROFILE", dir.join("home"));
         std::env::set_var("GM_DEMO", "1");
     }
+    crate::config::follow_env();
     let size = std::env::var("UI_TEST_SIZE").ok().and_then(|v| {
         let mut it = v.split(',').filter_map(|n| n.trim().parse::<f32>().ok());
         Some((it.next()?, it.next()?))
@@ -181,7 +183,7 @@ fn ui_shots() {
             let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
             let (wi, hi) = ((w * out.pixels_per_point) as usize, (h * out.pixels_per_point) as usize);
             let mut buf = vec![0u32; wi * hi];
-            crate::raster::paint_frame(&mut buf, wi, hi, 0, &tex, &prims, out.pixels_per_point);
+            crate::raster::paint_frame(&mut buf, wi, hi, 0, &mut tex, &prims, out.pixels_per_point);
             let img = image::RgbImage::from_fn(wi as u32, hi as u32, |x, y| {
                 let p = buf[y as usize * wi + x as usize];
                 image::Rgb([(p >> 16) as u8, (p >> 8) as u8, p as u8])

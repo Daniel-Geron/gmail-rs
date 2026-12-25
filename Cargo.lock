@@ -879,7 +879,7 @@ dependencies = [
 
 [[package]]
 name = "gmail-rs"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -895,8 +895,11 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "skrifa",
  "softbuffer",
  "unicode-bidi",
+ "unicode-properties",
+ "unicode-segmentation",
  "ureq",
  "windows",
  "windows-sys 0.59.0",
