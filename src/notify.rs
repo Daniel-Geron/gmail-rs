@@ -323,6 +323,7 @@ impl Shared {
 struct Agent {
     hwnd: HWND,
     icon: HICON,
+    large_icon: HICON,
     shared: Arc<Shared>,
     wake: mpsc::Sender<()>,
     paused_until: Option<Instant>,
@@ -645,14 +646,24 @@ unsafe fn show_balloon(hwnd: HWND, icon: HICON, title: &str, body: &str, sound: 
     }
 }
 
-fn make_icon() -> HICON {
-    let size = 32usize;
-    let rgba = crate::icon::smooth(size);
-    let mut bgra = rgba.clone();
+/// How big icons in the tray are. (This process isn't told the screen's scale, so it asks as one
+/// that is.)
+fn tray_size() -> usize {
+    use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_SYSTEM_AWARE, GetDpiForSystem, GetSystemMetricsForDpi, SetThreadDpiAwarenessContext};
+    unsafe {
+        let was = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
+        let n = GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem());
+        SetThreadDpiAwarenessContext(was);
+        n.clamp(16, 64) as usize
+    }
+}
+
+fn make_icon(size: usize) -> HICON {
+    let mut bgra = crate::icon::smooth(size);
     for px in bgra.chunks_exact_mut(4) {
         px.swap(0, 2);
     }
-    let and_mask = vec![0u8; size * size / 8];
+    let and_mask = vec![0u8; size.div_ceil(16) * 2 * size]; // (its lines are whole words)
     unsafe { CreateIcon(GetModuleHandleW(std::ptr::null()), size as i32, size as i32, 1, 32, and_mask.as_ptr(), bgra.as_ptr()) }
 }
 
@@ -725,7 +736,7 @@ fn tick(a: &mut Agent) {
         if !ok {
             let n = &notes[0];
             let win = !own && sound != crate::sounds::NONE;
-            unsafe { show_balloon(a.hwnd, a.icon, &n.from, &n.subject, win) };
+            unsafe { show_balloon(a.hwnd, a.large_icon, &n.from, &n.subject, win) };
         }
         if own && !crate::sounds::quiet() {
             crate::sounds::play(&sound);
@@ -843,11 +854,11 @@ pub fn run_agent() {
         if hwnd.is_null() {
             return;
         }
-        let icon = make_icon();
+        let (icon, large_icon) = (make_icon(tray_size()), make_icon(32));
         add_tray(hwnd, icon, "gmail-rs");
         let tc = wide("TaskbarCreated");
         AGENT.with(|cell| {
-            *cell.borrow_mut() = Some(Agent { hwnd, icon, shared, wake: wake_tx, paused_until: None, out_told: vec![], told_at: None, out_since: None, taskbar_created: RegisterWindowMessageW(tc.as_ptr()), tip: "Gmail".into() })
+            *cell.borrow_mut() = Some(Agent { hwnd, icon, large_icon, shared, wake: wake_tx, paused_until: None, out_told: vec![], told_at: None, out_since: None, taskbar_created: RegisterWindowMessageW(tc.as_ptr()), tip: "Gmail".into() })
         });
         SetTimer(hwnd, 1, 2_000, None);
         let mut msg: MSG = std::mem::zeroed();

@@ -1,6 +1,6 @@
 [package]
 name = "gmail-rs"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 description = "A lightweight native Windows client for Gmail, with several accounts and background notifications. No Electron, no browser engine."
 license = "MIT"

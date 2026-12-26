@@ -5,9 +5,10 @@
 //! character, and takes it that those go from left to right. So here the text is laid out in the
 //! order it's seen in (the right picture), and then every row's glyph list is replaced with one
 //! glyph per logical character whose x is where the cursor goes *before* that character: its left
-//! edge, or its right edge in right-to-left text. Plain left-to-right text is left to egui.
+//! edge, or its right edge in right-to-left text. Where the letters really are is in [`Signs`].
+//! Plain left-to-right text is left to egui.
 
-use crate::bidi::{has_rtl, is_rtl_char, line_runs, push, push_run, starts_rtl};
+use crate::bidi::{Order, has_rtl, push, push_run, starts_rtl, strong};
 use egui::epaint::text::{ByteIndex, CharIndex, LayoutSection};
 use egui::text::{CCursor, CCursorRange, LayoutJob};
 use egui::{Align, Color32, FontFamily, FontId, Galley, Rect, TextFormat, Vec2, pos2, vec2};
@@ -17,6 +18,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use unicode_segmentation::UnicodeSegmentation;
 
 /// The character that stands for a picture.
 const PIC: char = '\u{fffc}';
@@ -89,7 +91,7 @@ struct Face {
 #[derive(Default)]
 struct Sizes {
     scale: f32,
-    fonts: HashMap<(u32, FontFamily), (Face, HashMap<char, f32>)>,
+    fonts: HashMap<(u32, FontFamily), (Face, HashMap<String, f32>)>,
 }
 
 thread_local! {
@@ -97,7 +99,7 @@ thread_local! {
     static SIZES: RefCell<Sizes> = RefCell::default();
 }
 
-fn with_font<R>(ui: &egui::Ui, font: &FontId, f: impl FnOnce(&Face, &mut HashMap<char, f32>) -> R) -> R {
+fn with_font<R>(ui: &egui::Ui, font: &FontId, f: impl FnOnce(&Face, &mut HashMap<String, f32>) -> R) -> R {
     SIZES.with_borrow_mut(|s| {
         if s.scale != ui.pixels_per_point() {
             *s = Sizes { scale: ui.pixels_per_point(), ..Default::default() };
@@ -117,8 +119,16 @@ fn face(ui: &egui::Ui, font: &FontId) -> Face {
     with_font(ui, font, |f, _| *f)
 }
 
-fn char_width(ui: &egui::Ui, font: &FontId, c: char) -> f32 {
-    with_font(ui, font, |_, w| *w.entry(c).or_insert_with(|| ui.fonts_mut(|x| x.layout_no_wrap(c.to_string(), font.clone(), Color32::WHITE)).size().x))
+/// How wide a letter is (or an emoji, which can be several characters).
+fn sign_width(ui: &egui::Ui, font: &FontId, s: &str) -> f32 {
+    with_font(ui, font, |_, all| {
+        if let Some(w) = all.get(s) {
+            return *w;
+        }
+        let w = ui.fonts_mut(|x| x.layout_no_wrap(s.to_owned(), font.clone(), Color32::WHITE)).size().x;
+        all.insert(s.to_owned(), w);
+        w
+    })
 }
 
 /// How far below the baseline a row of this format goes.
@@ -134,7 +144,7 @@ pub fn directions<'a>(text: &'a str, set: impl Fn(usize) -> Option<bool>) -> Vec
     text.split('\n')
         .enumerate()
         .map(|(i, l)| {
-            last = set(i).unwrap_or_else(|| if l.chars().any(|c| is_rtl_char(c) || c.is_alphabetic()) { starts_rtl(l) } else { last });
+            last = set(i).or_else(|| strong(l)).unwrap_or(last);
             last
         })
         .collect()
@@ -143,13 +153,61 @@ pub fn directions<'a>(text: &'a str, set: impl Fn(usize) -> Option<bool>) -> Vec
 /// Room for the line next to a quote, like Gmail's 0.8ex + 1px + 1ex.
 const QUOTE: f32 = 13.0;
 
+/// A character of a row, or several that are one sign (a hand with a skin color, a letter with its
+/// vowel points), and where it is.
+#[derive(Clone, Copy, Debug)]
+struct Sign {
+    /// its characters' numbers in the row
+    from: usize,
+    to: usize,
+    left: f32,
+    right: f32,
+    rtl: bool,
+}
+
+impl Sign {
+    /// Its edge where reading it begins, …
+    fn start(&self) -> f32 {
+        if self.rtl { self.right } else { self.left }
+    }
+    /// … and where it ends.
+    fn end(&self) -> f32 {
+        if self.rtl { self.left } else { self.right }
+    }
+}
+
+/// The signs of a row in the order they're read in, and which way the row goes.
+#[derive(Clone, Debug, Default)]
+struct Signs {
+    all: Vec<Sign>,
+    rtl: bool,
+}
+
+impl Signs {
+    /// Those of a row that egui laid out by itself: it goes from left to right.
+    fn of(row: &egui::epaint::text::PlacedRow) -> Signs {
+        let at = |k: usize| row.pos.x + row.x_offset(CharIndex(k));
+        let chars: String = row.glyphs.iter().map(|g| g.chr).collect();
+        let mut to = 0;
+        let sign = |s: &str| {
+            let from = to;
+            to += s.chars().count();
+            Sign { from, to, left: at(from), right: at(to), rtl: false }
+        };
+        Signs { all: chars.graphemes(true).map(sign).collect(), rtl: false }
+    }
+}
+
+/// Where the letters of row `r` are. `rows`: see [`Extra::rows`].
+fn signs(g: &Galley, rows: &[Arc<Signs>], r: usize) -> Option<Arc<Signs>> {
+    rows.get(r).cloned().or_else(|| g.rows.get(r).map(|row| Arc::new(Signs::of(row))))
+}
+
 /// What's on a laid out text besides the letters, in the galley's coordinates.
 #[derive(Default)]
 struct Extra {
-    /// per row, each character's (left, width) from where the row starts
-    boxes: Vec<Arc<[(f32, f32)]>>,
-    /// ... and whether it goes from right to left
-    rtl: Vec<bool>,
+    /// where every row's letters are (none of a text that egui laid out by itself)
+    rows: Vec<Arc<Signs>>,
     pictures: Vec<(usize, Rect)>,
     bars: Vec<Rect>,
 }
@@ -291,8 +349,7 @@ fn lay(ui: &egui::Ui, text: &str, font: &FontId, color: Color32, width: f32, mul
         let down = vec2(0.0, g.rows[row].pos.y - l.galley.rows[0].pos.y);
         extra.pictures.extend(l.extra.pictures.iter().map(|(i, r)| (a + i, r.translate(down))));
         extra.bars.extend(l.extra.bars.iter().map(|r| r.translate(down)));
-        extra.boxes.extend(l.extra.boxes.iter().cloned());
-        extra.rtl.extend(&l.extra.rtl);
+        extra.rows.extend(l.extra.rows.iter().cloned());
         far = far.max(l.far);
         row += l.galley.rows.len();
     }
@@ -359,13 +416,15 @@ fn lay_line(ui: &egui::Ui, src: &Src) -> Laid {
             }
             if w > most + 0.5 && c[i] != PIC {
                 // too long for any row: it breaks anywhere
-                for k in i..e {
-                    let w = char_width(ui, &fmt(k).font_id, c[k]);
+                let mut k = i;
+                for s in text[byte[i]..byte[e]].graphemes(true) {
+                    let w = sign_width(ui, &fmt(k).font_id, s);
                     if x > 0.0 && x + w > most {
                         rows.push(Row { a: start, b: k, first });
                         (start, first, x) = (k, false, 0.0);
                     }
                     x += w;
+                    k += s.chars().count();
                 }
             } else {
                 x += w;
@@ -377,6 +436,7 @@ fn lay_line(ui: &egui::Ui, src: &Src) -> Laid {
     rows.push(Row { a: start, b: c.len(), first });
 
     // all of it in the order it's seen in
+    let order = Order::new(text, rtl);
     let mut job = LayoutJob::default();
     let mut seen: Vec<(Vec<(Piece, bool)>, f32)> = vec![];
     for (i, r) in rows.iter().enumerate() {
@@ -384,8 +444,8 @@ fn lay_line(ui: &egui::Ui, src: &Src) -> Laid {
         // (a row with nothing on it is as high as this says)
         push(&mut job, if i > 0 { "\n" } else { "" }, own);
         let mut all = vec![];
-        for (run, rtl) in line_runs(&text[byte[r.a]..byte[r.b]], rtl) {
-            let mut p = pieces(char_at[byte[r.a] + run.start], char_at[byte[r.a] + run.end]);
+        for (run, rtl) in order.runs(byte[r.a]..byte[r.b]) {
+            let mut p = pieces(char_at[run.start], char_at[run.end]);
             if rtl {
                 p.reverse();
             }
@@ -419,7 +479,7 @@ fn lay_line(ui: &egui::Ui, src: &Src) -> Laid {
         let mut job = LayoutJob::single_section(text.to_owned(), base.clone());
         job.wrap.max_width = if multiline { width.max(1.0) } else { f32::INFINITY };
         let galley = ui.fonts_mut(|f| f.layout_job(job));
-        let extra = Extra { boxes: vec![Arc::from([]); galley.rows.len()], rtl: vec![false; galley.rows.len()], ..Default::default() };
+        let extra = Extra { rows: galley.rows.iter().map(|r| Arc::new(Signs::of(r))).collect(), ..Default::default() };
         return Laid { far: galley.size().x, galley, extra };
     }
 
@@ -428,28 +488,32 @@ fn lay_line(ui: &egui::Ui, src: &Src) -> Laid {
     let mut far = width;
     for ((r, (all, low)), placed) in rows.iter().zip(&seen).zip(&mut g.rows) {
         let content = placed.row.size.x;
-        // where each character is: (left, width, right to left)
-        let mut geo = vec![(0.0f32, 0.0f32, false); r.b - r.a];
+        // where every sign is, from where the row starts
+        let mut signs: Vec<Sign> = vec![];
         let mut x = 0.0;
-        for (p, rtl) in all {
+        for (p, back) in all {
             let w = piece_width(p);
-            if p.pic.is_some() {
-                geo[p.a - r.a] = (x, w, *rtl);
-                x += w;
-                continue;
-            }
-            let ws: Vec<f32> = (p.a..p.b).map(|i| char_width(ui, &fmt(i).font_id, c[i])).collect();
-            let sum: f32 = ws.iter().sum();
+            let parts: Vec<(usize, f32)> = match p.pic {
+                Some(_) => vec![(1, w)],
+                None => text[byte[p.a]..byte[p.b]].graphemes(true).map(|s| (s.chars().count(), sign_width(ui, &fmt(p.a).font_id, s))).collect(),
+            };
+            let sum: f32 = parts.iter().map(|p| p.1).sum();
             let k = if sum > 0.0 { w / sum } else { 1.0 };
-            let mut acc = 0.0;
-            for (j, cw) in ws.iter().enumerate() {
-                let cw = cw * k;
-                geo[p.a - r.a + j] = (if *rtl { x + w - acc - cw } else { x + acc }, cw, *rtl);
-                acc += cw;
+            let (mut from, mut read) = (p.a - r.a, 0.0);
+            for (n, sw) in parts {
+                let sw = sw * k;
+                let left = if *back { x + w - read - sw } else { x + read };
+                signs.push(Sign { from, to: from + n, left, right: left + sw, rtl: *back });
+                from += n;
+                read += sw;
             }
             x += w;
         }
+        signs.sort_by_key(|s| s.from);
         let scale = if x > 0.0 { content / x } else { 1.0 };
+        for s in &mut signs {
+            (s.left, s.right) = (s.left * scale, s.right * scale);
+        }
 
         // spaces at its end don't count, nor does the bullet before it
         let end = (r.a..r.b).rev().find(|&i| c[i] != ' ').map_or(r.a, |i| i + 1);
@@ -474,8 +538,8 @@ fn lay_line(ui: &egui::Ui, src: &Src) -> Laid {
         let line_y = placed.pos.y + height - low;
         for (p, _) in all {
             if let Some(size) = p.pic {
-                let at = pos2(placed.pos.x + geo[p.a - r.a].0 * scale, line_y - size.y);
-                extra.pictures.push((p.a, Rect::from_min_size(at, size)));
+                let left = signs.iter().find(|s| s.from == p.a - r.a).map_or(0.0, |s| s.left);
+                extra.pictures.push((p.a, Rect::from_min_size(pos2(placed.pos.x + left, line_y - size.y), size)));
             }
         }
         for k in 0..l.quote {
@@ -483,33 +547,51 @@ fn lay_line(ui: &egui::Ui, src: &Src) -> Laid {
             let x = snap(if rtl { width - 1.0 - x } else { x });
             extra.bars.push(Rect::from_min_size(pos2(x, placed.pos.y), vec2(1.0, height)));
         }
-        extra.boxes.push(geo.iter().map(|&(l, w, _)| (l * scale, w * scale)).collect());
-        extra.rtl.push(rtl);
         let row = Arc::make_mut(&mut placed.row);
+        // The glyph list is replaced below, so the painter can no longer tell which vertices
+        // belong to color emoji (and would tint them with the text color): bake their color now.
+        let colored: Vec<usize> = row
+            .visuals
+            .glyph_vertex_range
+            .clone()
+            .filter(|&v| {
+                let i = row.glyphs.partition_point(|g| g.first_vertex as usize <= v);
+                i.checked_sub(1).and_then(|i| row.glyphs.get(i)).is_some_and(|g| g.is_color && !g.uv_rect.is_nothing())
+            })
+            .collect();
+        for v in colored {
+            let v = &mut row.visuals.mesh.vertices[v];
+            v.color = Color32::from_white_alpha(v.color.a());
+        }
         if let Some(template) = row.glyphs.first().copied() {
             let vend = row.visuals.glyph_vertex_range.end as u32;
-            row.glyphs = geo
+            row.glyphs = signs
                 .iter()
-                .enumerate()
-                .map(|(j, &(l, w, back))| {
+                .flat_map(|s| (s.from..s.to).map(move |j| (j, s)))
+                .map(|(j, s)| {
                     let i = r.a + j;
                     let f = face(ui, &if c[i] == PIC { base } else { fmt(i) }.font_id);
                     let mut gl = template;
                     gl.chr = c[i];
-                    gl.pos = pos2(if back { (l + w) * scale } else { l * scale }, height - low);
-                    gl.advance_width = w * scale;
+                    // (all of a sign's width is its first character's)
+                    let first = j == s.from;
+                    gl.pos = pos2(if first { s.start() } else { s.end() }, height - low);
+                    gl.advance_width = if first { s.right - s.left } else { 0.0 };
                     (gl.font_ascent, gl.font_height, gl.line_height) = (f.ascent, f.height, f.height);
                     gl.first_vertex = vend;
+                    gl.is_color = false;
                     gl
                 })
                 .collect();
         } else {
             row.glyphs.clear();
         }
-        // the end of a row is `size.x`: in right-to-left text that's its left edge
-        if rtl {
-            row.size.x = 0.0;
+        // where the cursor goes at the end of a row is `size.x`
+        row.size.x = signs.last().map_or(0.0, Sign::end);
+        for s in &mut signs {
+            (s.left, s.right) = (s.left + placed.pos.x, s.right + placed.pos.x);
         }
+        extra.rows.push(Arc::new(Signs { all: signs, rtl }));
     }
     Laid { galley: Arc::new(g), extra, far }
 }
@@ -528,60 +610,121 @@ fn row_starts(g: &Galley) -> Vec<(usize, usize)> {
         .collect()
 }
 
-/// Where the cursor goes in row `r` before its character `k`.
-fn x_in(g: &Galley, r: usize, k: usize) -> f32 {
-    g.rows.get(r).map_or(0.0, |row| row.pos.x + row.x_offset(CharIndex(k)))
+/// Where the cursor is: (row, x), and whether the letter it stands at goes from right to left.
+///
+/// Where two directions meet, one place in the text is two places on screen: after "Dan" in
+/// "שלום Dan שלום" is at the right of that word, and before the space that follows is at its left.
+/// `prefer_next_row` says which it is: with the letter that comes after the cursor, or else with
+/// the one before it.
+fn caret(g: &Galley, rows: &[Arc<Signs>], at: CCursor) -> (usize, f32, bool) {
+    let l = g.layout_from_cursor(at);
+    let r = l.row.min(g.rows.len().saturating_sub(1));
+    let k = l.column.0;
+    let start = g.rows.get(r).map_or(0.0, |row| row.pos.x);
+    let Some(line) = signs(g, rows, r) else { return (r, start, false) };
+    let before = line.all.iter().find(|s| s.from < k && k <= s.to);
+    let after = line.all.iter().find(|s| s.from <= k && k < s.to);
+    match (before, after) {
+        (Some(s), None) => (r, s.end(), s.rtl),
+        (Some(s), Some(_)) if !at.prefer_next_row => (r, s.end(), s.rtl),
+        (_, Some(s)) => (r, s.start(), s.rtl),
+        (None, None) => (r, start, line.rtl),
+    }
 }
 
-/// The place in row `r` nearest to `x`.
-fn nearest(g: &Galley, r: usize, x: f32) -> CCursor {
-    let (base, n) = row_starts(g).get(r).copied().unwrap_or_default();
-    let far = |k: usize| (x_in(g, r, k) - x).abs();
-    let k = (0..=n).min_by(|a, b| far(*a).total_cmp(&far(*b))).unwrap_or(0);
-    CCursor { index: CharIndex(base + k), prefer_next_row: k == 0 }
+/// The place in row `r` nearest to `x`: beside the letter that's there.
+fn nearest(g: &Galley, rows: &[Arc<Signs>], r: usize, x: f32) -> CCursor {
+    let base = row_starts(g).get(r).map_or(0, |s| s.0);
+    let at = |k: usize, next: bool| CCursor { index: CharIndex(base + k), prefer_next_row: next };
+    let Some(line) = signs(g, rows, r) else { return at(0, true) };
+    let left = line.all.iter().map(|s| s.left).fold(f32::INFINITY, f32::min);
+    let right = line.all.iter().map(|s| s.right).fold(f32::NEG_INFINITY, f32::max);
+    if x <= left || x >= right {
+        // beside the row: where it starts, or where it ends
+        if (x <= left) != line.rtl {
+            return at(0, true);
+        }
+        let soft = r + 1 < g.rows.len() && !g.rows[r].ends_with_newline;
+        // (of a row that goes on below: not after the space there, which can't be seen)
+        return match line.all.last() {
+            Some(s) if soft && g.rows[r].glyphs.get(s.from).is_some_and(|g| g.chr == ' ') => at(s.from, false),
+            s => at(s.map_or(0, |s| s.to), false),
+        };
+    }
+    let far = |s: &&Sign| (s.left - x).max(x - s.right).max(0.0);
+    let Some(s) = line.all.iter().filter(|s| s.right > s.left).min_by(|a, b| far(a).total_cmp(&far(b))) else { return at(0, true) };
+    if (x < (s.left + s.right) / 2.0) == s.rtl { at(s.to, false) } else { at(s.from, true) }
+}
+
+/// The row at this height, or the one nearest to it.
+fn row_at(g: &Galley, y: f32) -> usize {
+    g.rows.iter().position(|r| y < r.pos.y + r.size.y).unwrap_or(g.rows.len().saturating_sub(1))
 }
 
 /// The place in the text nearest to `p` (in the galley's coordinates).
-fn cursor_at(g: &Galley, p: Vec2) -> CCursor {
-    let r = g.rows.iter().position(|r| p.y < r.pos.y + r.size.y).unwrap_or(g.rows.len().saturating_sub(1));
-    nearest(g, r, p.x)
+fn cursor_at(g: &Galley, rows: &[Arc<Signs>], p: Vec2) -> CCursor {
+    nearest(g, rows, row_at(g, p.y), p.x)
 }
 
-/// Where the cursor is: (row, x).
-fn caret(g: &Galley, at: CCursor) -> (usize, f32) {
-    let l = g.layout_from_cursor(at);
-    let r = l.row.min(g.rows.len().saturating_sub(1));
-    (r, x_in(g, r, l.column.0))
+/// The character that's at `p`. Beside a row: its first or its last one that can be seen. In an empty
+/// row: where that is in the text.
+fn char_at(g: &Galley, rows: &[Arc<Signs>], p: Vec2) -> usize {
+    let r = row_at(g, p.y);
+    let base = row_starts(g).get(r).map_or(0, |s| s.0);
+    let Some(line) = signs(g, rows, r) else { return base };
+    let wide = || line.all.iter().filter(|s| s.right > s.left);
+    if let Some(s) = wide().find(|s| s.left <= p.x && p.x < s.right) {
+        return base + s.from;
+    }
+    let mut seen = wide().filter(|s| g.rows[r].glyphs.get(s.from).is_some_and(|g| !g.chr.is_whitespace()));
+    let at_left = wide().all(|s| p.x < s.left);
+    base + if at_left != line.rtl { seen.next() } else { seen.next_back() }.map_or(0, |s| s.from)
 }
 
-/// One step to the right (or left) on screen: in mixed text that isn't always the next character.
-fn sideways(g: &Galley, at: CCursor, right: bool, total: usize) -> CCursor {
-    let (r, x) = caret(g, at);
-    let Some(&(base, n)) = row_starts(g).get(r) else { return at };
-    let mut best: Option<(f32, usize)> = None;
-    for k in 0..=n {
-        let d = if right { x_in(g, r, k) - x } else { x - x_in(g, r, k) };
-        if base + k != at.index.0 && d > 0.5 && best.is_none_or(|b| d < b.0) {
-            best = Some((d, k));
+/// The word (`taps` 2) or the paragraph that the character `n` is in; nothing in an empty row.
+fn around(text: &str, n: usize, taps: u32) -> Range<usize> {
+    let total = text.chars().count();
+    // (after the last letter is still with it)
+    let n = if n >= total && !text.ends_with('\n') { total.saturating_sub(1) } else { n };
+    let parts: Vec<&str> = if taps == 2 { text.split_word_bounds().collect() } else { text.split_inclusive('\n').collect() };
+    let mut from = 0;
+    for part in parts {
+        let to = from + part.chars().count();
+        if n < to {
+            let end = to - usize::from(part.ends_with('\n'));
+            return if from < end { from..end } else { n..n };
         }
+        from = to;
     }
-    if let Some((_, k)) = best {
-        return CCursor { index: CharIndex(base + k), prefer_next_row: k == 0 };
-    }
-    // at the side of the row: on the row after it or before it, whichever comes there
-    let rtl = n > 0 && x_in(g, r, 0) > x_in(g, r, n);
-    if right != rtl {
-        let next = base + n + usize::from(g.rows[r].ends_with_newline);
-        CCursor { index: CharIndex(next.min(total)), prefer_next_row: true }
-    } else {
-        CCursor::new(base.saturating_sub(1))
+    n..n
+}
+
+/// One step to the right (or left) on screen, over one letter: in mixed text that isn't always the
+/// next one.
+fn sideways(g: &Galley, rows: &[Arc<Signs>], at: CCursor, right: bool, total: usize) -> CCursor {
+    let (r, x, _) = caret(g, rows, at);
+    let (Some(line), Some(&(base, n))) = (signs(g, rows, r), row_starts(g).get(r)) else { return at };
+    let ahead = |s: &&Sign| s.right - s.left > 0.1 && if right { s.left > x - 0.05 } else { s.right < x + 0.05 };
+    let near = |s: &&Sign| if right { s.left - x } else { x - s.right };
+    let newline = g.rows[r].ends_with_newline;
+    let next_row = CCursor { index: CharIndex((base + n + usize::from(newline)).min(total)), prefer_next_row: true };
+    match line.all.iter().filter(ahead).min_by(|a, b| near(a).total_cmp(&near(b))) {
+        Some(s) if right == s.rtl => CCursor { index: CharIndex(base + s.from), prefer_next_row: true },
+        // (after the last space of a row that goes on below is where the next one starts)
+        Some(s) if s.to == n && !newline && r + 1 < g.rows.len() => next_row,
+        Some(s) => CCursor { index: CharIndex(base + s.to), prefer_next_row: false },
+        // at the side of the row: on the one after it or before it, whichever comes there
+        None if right != line.rtl => next_row,
+        None => CCursor::new(base.saturating_sub(1)),
     }
 }
 
-/// The caret on screen (in the galley's coordinates): as high as the letters there.
-fn caret_rect(ui: &egui::Ui, g: &Galley, at: CCursor, font: &FontId) -> Rect {
-    let (r, x) = caret(g, at);
-    let Some(row) = g.rows.get(r) else { return Rect::from_min_size(pos2(0.0, 0.0), vec2(1.0, font.size)) };
+/// The caret on screen (in the galley's coordinates), as high as the letters there; and whether it
+/// goes to the left of its place, as in right-to-left text. (Else it'd be over the letter that was
+/// typed last: a Hebrew י is hardly wider than the caret.)
+fn caret_rect(ui: &egui::Ui, g: &Galley, rows: &[Arc<Signs>], at: CCursor, font: &FontId) -> (Rect, bool) {
+    let (r, x, back) = caret(g, rows, at);
+    let Some(row) = g.rows.get(r) else { return (Rect::from_min_size(pos2(0.0, 0.0), vec2(1.0, font.size)), false) };
     let k = g.layout_from_cursor(at).column.0;
     let near = row.glyphs.get(k.saturating_sub(1)).or(row.glyphs.get(k));
     let (top, height) = match near {
@@ -591,18 +734,113 @@ fn caret_rect(ui: &egui::Ui, g: &Galley, at: CCursor, font: &FontId) -> Rect {
             ((row.size.y - f.height) / 2.0, f.height)
         }
     };
-    Rect::from_min_size(pos2(x, row.pos.y + top), vec2(1.0, height))
+    (Rect::from_min_size(pos2(x, row.pos.y + top), vec2(1.0, height)), back)
 }
 
-/// Whether the caret goes to the left of its place, as in right-to-left text: it's over the
-/// letter that comes next then, and never over the one that was typed last. (A Hebrew י is
-/// hardly wider than the caret.)
-fn leans_left(g: &Galley, extra: &Extra, at: CCursor) -> bool {
-    let l = g.layout_from_cursor(at);
-    let next = |r: usize| Some((g.rows.get(r)?.glyphs.get(l.column.0)?.pos.x, *extra.boxes.get(r)?.get(l.column.0)?));
-    match next(l.row) {
-        Some((x, (left, w))) if w > 0.0 => x > left + w / 2.0,
-        _ => extra.rtl.get(l.row).is_some_and(|r| *r),
+/// Backspace and Delete next to an emoji made of several characters (❤️, 👍🏽, 👨‍👩‍👧) remove all of it:
+/// egui removes one character, and what's left of it is another emoji or can't be seen. Returns
+/// whether something was removed.
+fn delete_sign(ui: &egui::Ui, id: egui::Id, text: &mut String) -> bool {
+    let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), id) else { return false };
+    let Some(at) = st.cursor.char_range().and_then(|r| r.single()).map(|c| c.index.0) else { return false };
+    let byte = text.char_indices().nth(at).map_or(text.len(), |c| c.0);
+    let mut gone: Option<Range<usize>> = None;
+    ui.input_mut(|i| {
+        i.events.retain(|e| {
+            let egui::Event::Key { key, pressed: true, modifiers, .. } = e else { return true };
+            if gone.is_some() || !modifiers.is_none() {
+                return true;
+            }
+            let sign = match key {
+                // (a letter's vowel points go one by one)
+                egui::Key::Backspace => text[..byte].graphemes(true).next_back().filter(|g| !g.starts_with(char::is_alphabetic)).map(|g| byte - g.len()..byte),
+                egui::Key::Delete => text[byte..].graphemes(true).next().map(|g| byte..byte + g.len()),
+                _ => None,
+            };
+            gone = sign.filter(|r| text[r.clone()].chars().nth(1).is_some());
+            gone.is_none()
+        });
+    });
+    let Some(r) = gone else { return false };
+    let at = CCursor::new(text[..r.start].chars().count());
+    text.replace_range(r, "");
+    st.cursor.set_char_range(Some(CCursorRange::one(at)));
+    st.store(ui.ctx(), id);
+    true
+}
+
+/// A cursor that got inside a sign goes to its end, or to its start if that's where it came from.
+fn outside(text: &str, c: CCursor, was: Option<usize>) -> CCursor {
+    let mut n = 0;
+    for g in text.graphemes(true) {
+        let to = n + g.chars().count();
+        if c.index.0 <= n {
+            break;
+        }
+        if c.index.0 < to {
+            let back = was.is_some_and(|w| c.index.0 < w);
+            return CCursor { index: CharIndex(if back { n } else { to }), ..c };
+        }
+        n = to;
+    }
+    c
+}
+
+/// The presses on a text box.
+#[derive(Clone)]
+struct Presses {
+    /// where the box is
+    rect: Rect,
+    /// when and where the button went down, and when it came up again
+    down: (f64, egui::Pos2),
+    up: f64,
+    /// how often in a row (0: not on this box, or with Shift), and the word or the paragraph that was
+    /// there
+    taps: u32,
+    took: Option<Range<usize>>,
+}
+
+impl Presses {
+    /// What's known of this box.
+    fn of<R>(ui: &egui::Ui, id: egui::Id, f: impl FnOnce(&mut Presses) -> R) -> R {
+        let none = || Presses { rect: Rect::NOTHING, down: (f64::NEG_INFINITY, egui::Pos2::ZERO), up: f64::NEG_INFINITY, taps: 0, took: None };
+        ui.data_mut(|d| f(d.get_temp_mut_or_insert_with(id.with("presses"), none)))
+    }
+
+    /// How often in a row it was pressed, for as long as the button is down. (egui counts them as
+    /// well, but only says so when it's up again.)
+    fn count(ui: &egui::Ui, id: egui::Id) -> u32 {
+        let (pressed, released, held, at, time, shift) = ui.input(|i| {
+            let p = &i.pointer;
+            (p.primary_pressed(), p.primary_released(), p.primary_down(), p.interact_pos(), i.time, i.modifiers.shift)
+        });
+        if !pressed && !released && !held {
+            return 0;
+        }
+        let at = at.map(|p| ui.ctx().layer_transform_from_global(ui.layer_id()).map_or(p, |t| t * p)).unwrap_or_default();
+        Presses::of(ui, id, |p| {
+            if pressed {
+                let again = (time - p.down.0 < 0.5 || time - p.up < 0.3) && p.down.1.distance(at) < 6.0;
+                p.taps = if shift || !p.rect.contains(at) { 0 } else if again { (p.taps + 1).min(3) } else { 1 };
+                p.down = (time, at);
+                p.took = None;
+            }
+            if released {
+                p.up = time;
+            }
+            p.taps
+        })
+    }
+
+    /// From the word (or the paragraph) that was pressed to the one that's under the pointer now.
+    fn taken(ui: &egui::Ui, id: egui::Id, here: Range<usize>) -> CCursorRange {
+        let first = Presses::of(ui, id, |p| p.took.get_or_insert_with(|| here.clone()).clone());
+        let (primary, secondary) = if here.start < first.start {
+            (CCursor { index: CharIndex(here.start), prefer_next_row: true }, CCursor::new(first.end))
+        } else {
+            (CCursor::new(here.end.max(first.end)), CCursor { index: CharIndex(first.start), prefer_next_row: true })
+        };
+        CCursorRange { primary, secondary, h_pos: None }
     }
 }
 
@@ -623,7 +861,7 @@ pub struct Shown {
     /// where the cursor is on screen, and whether it just moved
     pub caret: Option<Rect>,
     pub moved: bool,
-    boxes: Vec<Arc<[(f32, f32)]>>,
+    rows: Vec<Arc<Signs>>,
 }
 
 impl Shown {
@@ -631,34 +869,22 @@ impl Shown {
     /// (One for each row they're in.)
     pub fn lines(&self, sel: Range<usize>) -> Vec<(egui::Rangef, f32)> {
         let mut out = vec![];
-        for (ri, (base, n)) in row_starts(&self.galley).into_iter().enumerate() {
-            let (lo, hi) = (sel.start.max(base), sel.end.min(base + n));
-            let row = &self.galley.rows[ri];
-            let x = (lo..hi.max(lo)).filter_map(|k| self.boxes.get(ri)?.get(k - base)).fold(None, |x: Option<(f32, f32)>, b| {
-                let (l, r) = x.unwrap_or((b.0, b.0 + b.1));
-                Some((l.min(b.0), r.max(b.0 + b.1)))
+        for (r, (base, n)) in row_starts(&self.galley).into_iter().enumerate() {
+            if sel.end <= base || base + n <= sel.start {
+                continue;
+            }
+            let Some(line) = signs(&self.galley, &self.rows, r) else { continue };
+            let row = &self.galley.rows[r];
+            let x = line.all.iter().filter(|s| s.from + base < sel.end && sel.start < s.to + base).fold(None, |x: Option<(f32, f32)>, s| {
+                let (l, r) = x.unwrap_or((s.left, s.right));
+                Some((l.min(s.left), r.max(s.right)))
             });
-            if let Some((l, r)) = x {
-                let left = self.pos.x + row.pos.x;
-                out.push((egui::Rangef::new(left + l, left + r), self.pos.y + row.pos.y + row.glyphs.get(lo - base).map_or(row.size.y, |g| g.pos.y)));
+            if let Some((left, right)) = x {
+                let stand = row.glyphs.get(sel.start.saturating_sub(base)).map_or(row.size.y, |g| g.pos.y);
+                out.push((egui::Rangef::new(self.pos.x + left, self.pos.x + right), self.pos.y + row.pos.y + stand));
             }
         }
         out
-    }
-
-    /// The character under a place on screen.
-    pub fn at(&self, p: egui::Pos2) -> Option<usize> {
-        let p = p - self.pos;
-        let r = self.galley.rows.iter().position(|r| (r.pos.y..r.pos.y + r.size.y).contains(&p.y))?;
-        let (base, _) = row_starts(&self.galley)[r];
-        let row = &self.galley.rows[r];
-        row.glyphs.iter().enumerate().position(|(k, gl)| {
-            let from = row.pos.x + gl.pos.x;
-            // (of a right-to-left letter this is its right edge)
-            let next = row.pos.x + row.x_offset(CharIndex(k + 1));
-            let to = if next < from && gl.advance_width > 0.0 { from - gl.advance_width } else { from + gl.advance_width };
-            (from.min(to)..from.max(to)).contains(&p.x)
-        }).map(|k| base + k)
     }
 }
 
@@ -733,20 +959,24 @@ pub fn editor(ui: &mut egui::Ui, text: &mut String, font: FontId, salt: &str, lo
     show(ui, text, font, true, salt, looks, true, cfg)
 }
 
-/// `open`: it has no frame of its own, so what's selected can be painted behind the letters.
+/// `open`: it has no frame of its own.
 fn show(ui: &mut egui::Ui, text: &mut String, font: FontId, multiline: bool, salt: &str, looks: &dyn Fn(&str) -> Rc<Looks>, open: bool, cfg: impl FnOnce(egui::TextEdit) -> egui::TextEdit) -> Shown {
     let id = ui.make_persistent_id(("bidi_edit", salt));
-    // then the arrows, the caret and the selection are done here: egui takes every row to go
-    // from left to right
-    let first = looks(text);
-    let own = first.needs_more(ui, text, &font);
     let focused = ui.memory(|m| m.has_focus(id));
+    let deleted = focused && delete_sign(ui, id, text);
+    let taps = Presses::count(ui, id);
+    // then the arrows, the mouse and the selection are done here: egui takes every row to go from
+    // left to right (and where a word begins or ends, a double click takes the one beside it too,
+    // in any text)
+    let first = looks(text);
+    let own = first.needs_more(ui, text, &font) || taps > 1;
     let before = egui::TextEdit::load_state(ui.ctx(), id);
+    let was = before.as_ref().and_then(|s| s.cursor.char_range());
     let mut moves: Vec<(Move, bool)> = vec![];
     if focused {
         // Ctrl+arrow goes by words, in the direction the line is read in
         let back = own && {
-            let at = before.as_ref().and_then(|s| s.cursor.char_range()).map_or(0, |r| r.primary.index.0);
+            let at = was.map_or(0, |r| r.primary.index.0);
             let set = &first.lines;
             let line = text.chars().take(at).filter(|c| *c == '\n').count();
             directions(text, |i| set.get(i).and_then(|l| l.rtl)).get(line).copied().unwrap_or(false)
@@ -781,7 +1011,8 @@ fn show(ui: &mut egui::Ui, text: &mut String, font: FontId, multiline: bool, sal
     }
     let stroke = ui.visuals().text_cursor.stroke;
     let fill = ui.visuals().selection.bg_fill;
-    let slot = ui.painter().add(egui::Shape::Noop);
+    let layer = ui.layer_id();
+    let shapes = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx().0);
     let mut extra = Extra::default();
     let mut out = ui
         .scope(|ui| {
@@ -806,19 +1037,35 @@ fn show(ui: &mut egui::Ui, text: &mut String, font: FontId, multiline: bool, sal
         .inner;
     let g = out.galley.clone();
     let pos = out.galley_pos;
-    let resp = out.response.response.clone();
+    let mut resp = out.response.response.clone();
+    Presses::of(ui, id, |p| p.rect = resp.interact_rect);
+    if deleted {
+        resp.mark_changed();
+    }
     let mut st = out.state.clone();
     let mut range = st.cursor.char_range();
-    let was = before.as_ref().and_then(|s| s.cursor.char_range());
     // the same as egui does with the mouse, with the right idea of where the characters are
     let mut touched = false;
     if own && !resp.secondary_clicked() {
         if let (Some(p), Some(mut b)) = (resp.interact_pointer_pos(), before) {
-            if !resp.changed() && b.cursor.pointer_interaction(ui, &resp, cursor_at(&g, p - pos), &g, ui.ctx().is_being_dragged(id)) {
+            if !resp.changed() && b.cursor.pointer_interaction(ui, &resp, cursor_at(&g, &extra.rows, p - pos), &g, ui.ctx().is_being_dragged(id)) {
                 st.cursor = b.cursor;
-                range = st.cursor.char_range();
+                range = if taps > 1 {
+                    Some(Presses::taken(ui, id, around(text, char_at(&g, &extra.rows, p - pos), taps)))
+                } else {
+                    st.cursor.char_range()
+                };
                 touched = true;
             }
+        }
+    }
+    // the cursor is with the letter that was just typed; where a key took it, with the next one;
+    // and otherwise it stays with the one it was with (egui forgets which that is)
+    if let Some(c) = range.as_mut().map(|r| &mut r.primary).filter(|_| own && !touched) {
+        let same = was.map(|w| w.primary).filter(|w| w.index == c.index && !resp.changed());
+        let to = same.unwrap_or(CCursor { prefer_next_row: !resp.changed(), ..*c });
+        if same.is_some() || g.layout_from_cursor(to).row == g.layout_from_cursor(*c).row {
+            *c = to;
         }
     }
     // a right click puts the cursor where it is (unless it's on the selection, which stays for
@@ -829,11 +1076,15 @@ fn show(ui: &mut egui::Ui, text: &mut String, font: FontId, multiline: bool, sal
     }
     if resp.secondary_clicked() {
         if let Some(p) = resp.interact_pointer_pos() {
-            let at = cursor_at(&g, p - pos);
+            let at = cursor_at(&g, &extra.rows, p - pos);
             let on_it = was.is_some_and(|r| !r.is_empty() && (r.sorted_cursors()[0].index..=r.sorted_cursors()[1].index).contains(&at.index));
             range = if on_it { was } else { Some(CCursorRange::one(at)) };
             ui.memory_mut(|m| m.request_focus(id));
         }
+    }
+    if let Some(r) = range.as_mut() {
+        r.primary = outside(text, r.primary, was.map(|w| w.primary.index.0));
+        r.secondary = outside(text, r.secondary, was.map(|w| w.primary.index.0));
     }
     let total = text.chars().count();
     for (m, shift) in moves {
@@ -841,14 +1092,14 @@ fn show(ui: &mut egui::Ui, text: &mut String, font: FontId, multiline: bool, sal
         let to = match m {
             Move::Side(right) if !shift && !r.is_empty() => {
                 // to that side of what's selected
-                let (p, s) = (caret(&g, r.primary), caret(&g, r.secondary));
+                let (p, s) = (caret(&g, &extra.rows, r.primary), caret(&g, &extra.rows, r.secondary));
                 let ahead = if p.0 != s.0 { (p.0 > s.0) == right } else { (p.1 > s.1) == right };
                 range = Some(CCursorRange::one(if ahead { r.primary } else { r.secondary }));
                 continue;
             }
-            Move::Side(right) => sideways(&g, r.primary, right, total),
+            Move::Side(right) => sideways(&g, &extra.rows, r.primary, right, total),
             Move::Rows(by) => {
-                let (row, x) = caret(&g, r.primary);
+                let (row, x, _) = caret(&g, &extra.rows, r.primary);
                 let x = r.h_pos.unwrap_or(x);
                 // a page is what's in view, less a row
                 let page = || ((ui.clip_rect().height() / g.rows.get(row).map_or(20.0, |r| r.size.y.max(8.0))) as i32 - 1).max(1);
@@ -859,7 +1110,7 @@ fn show(ui: &mut egui::Ui, text: &mut String, font: FontId, multiline: bool, sal
                 } else if by.abs() == 1 && to as usize >= g.rows.len() {
                     CCursor::new(total)
                 } else {
-                    nearest(&g, to.clamp(0, g.rows.len() as i32 - 1) as usize, x)
+                    nearest(&g, &extra.rows, to.clamp(0, g.rows.len() as i32 - 1) as usize, x)
                 };
                 range = Some(CCursorRange { primary: c, secondary: if shift { r.secondary } else { c }, h_pos: Some(x) });
                 continue;
@@ -876,10 +1127,11 @@ fn show(ui: &mut egui::Ui, text: &mut String, font: FontId, multiline: bool, sal
         range = was;
     }
     let moved = !kept && full(range) != full(out.state.cursor.char_range());
-    if moved || kept {
+    if moved || kept || touched {
         st.cursor.set_char_range(range);
     }
-    if moved {
+    // (that egui has forgotten which letter the cursor is with is nothing new)
+    if moved && full(range) != full(was) {
         ui.ctx().request_repaint();
     }
     if moved || kept || touched {
@@ -897,21 +1149,32 @@ fn show(ui: &mut egui::Ui, text: &mut String, font: FontId, multiline: bool, sal
         if own && !r.is_empty() {
             let [a, b] = r.sorted_cursors();
             // behind the letters, except where a color behind them would hide it
-            let over = |i: usize| !open || first.format(i).is_some_and(|f| f.background.a() > 0);
+            let over = |i: usize| first.format(i).is_some_and(|f| f.background.a() > 0);
             let all: Vec<usize> = (a.index.0..b.index.0).collect();
             let mut behind = vec![];
             for run in all.chunk_by(|x, y| over(*x) == over(*y)) {
                 let on_top = over(run[0]);
-                let shapes = marked(&g, &extra.boxes, run[0]..run[run.len() - 1] + 1).into_iter().map(|m| egui::Shape::rect_filled(m.translate(shift), 0.0, if on_top { fill.gamma_multiply(0.5) } else { fill }));
+                let shapes = marked(&g, &extra.rows, run[0]..run[run.len() - 1] + 1).into_iter().map(|m| egui::Shape::rect_filled(m.translate(shift), 0.0, if on_top { fill.gamma_multiply(0.5) } else { fill }));
                 if on_top { painter.extend(shapes) } else { behind.extend(shapes) }
             }
-            painter.set(slot, egui::Shape::Vec(behind));
+            ui.ctx().graphics_mut(|all| {
+                let list = all.entry(layer);
+                let mine = |s: &egui::epaint::ClippedShape| matches!(&s.shape, egui::Shape::Text(t) if Arc::ptr_eq(&t.galley, &g));
+                let at = list.all_entries().skip(shapes).position(mine);
+                if let Some(i) = at {
+                    list.mutate_shape(egui::layers::ShapeIdx(shapes + i), |s| {
+                        behind.push(std::mem::replace(&mut s.shape, egui::Shape::Noop));
+                        s.shape = egui::Shape::Vec(behind);
+                    });
+                }
+            });
         }
     }
     let mut caret = None;
     let jumped = full(was) != full(range) || resp.changed();
     if let Some(r) = range.filter(|_| has_focus) {
-        let c = caret_rect(ui, &g, r.primary, &font).translate(shift);
+        let (c, back) = caret_rect(ui, &g, &extra.rows, r.primary, &font);
+        let c = c.translate(shift);
         caret = Some(c);
         // blinking starts over when it moves, or something's typed
         let now = ui.input(|i| i.time);
@@ -933,28 +1196,29 @@ fn show(ui: &mut egui::Ui, text: &mut String, font: FontId, multiline: bool, sal
             if t < HALF {
                 let ppp = ui.pixels_per_point();
                 let w = (stroke.width * ppp).round().max(1.0) / ppp;
-                let left = (c.left() * ppp).round() / ppp - if leans_left(&g, &extra, r.primary) { w } else { 0.0 };
+                let left = (c.left() * ppp).round() / ppp - if back { w } else { 0.0 };
                 painter.rect_filled(Rect::from_min_max(pos2(left, c.top()), pos2(left + w, c.bottom())), 0.0, stroke.color);
             }
             ui.ctx().request_repaint_after_secs((HALF - t % HALF) as f32);
         }
     }
-    Shown { response: resp, galley: g, pos, pictures: extra.pictures.into_iter().map(|(i, r)| (i, r.translate(shift))).collect(), range, caret, moved: jumped, boxes: extra.boxes }
+    Shown { response: resp, galley: g, pos, pictures: extra.pictures.into_iter().map(|(i, r)| (i, r.translate(shift))).collect(), range, caret, moved: jumped, rows: extra.rows }
 }
 
 /// Where the characters `sel` are, as few rectangles as possible.
-fn marked(g: &Galley, boxes: &[Arc<[(f32, f32)]>], sel: Range<usize>) -> Vec<Rect> {
+fn marked(g: &Galley, rows: &[Arc<Signs>], sel: Range<usize>) -> Vec<Rect> {
     let mut out = vec![];
-    for (ri, (base, n)) in row_starts(g).into_iter().enumerate() {
-        let (lo, hi) = (sel.start.max(base), sel.end.min(base + n));
-        let row = &g.rows[ri];
-        let (top, bottom) = (row.pos.y, row.pos.y + row.size.y);
-        let mut spans: Vec<(f32, f32)> = (lo..hi.max(lo)).filter_map(|k| boxes.get(ri)?.get(k - base)).map(|&(l, w)| (row.pos.x + l, row.pos.x + l + w)).collect();
+    for (r, (base, n)) in row_starts(g).into_iter().enumerate() {
+        if sel.end <= base || base + n < sel.start {
+            continue;
+        }
+        let Some(line) = signs(g, rows, r) else { continue };
+        let row = &g.rows[r];
+        let mut spans: Vec<(f32, f32)> = line.all.iter().filter(|s| s.from + base < sel.end && sel.start < s.to + base).map(|s| (s.left, s.right)).collect();
         // a newline that's selected shows as a little at the end of its row
         if row.ends_with_newline && sel.contains(&(base + n)) {
-            let end = x_in(g, ri, n);
-            let back = n > 0 && x_in(g, ri, 0) > end;
-            spans.push(if back { (end - 5.0, end) } else { (end, end + 5.0) });
+            let (l, r) = line.all.iter().fold((row.pos.x, row.pos.x), |(l, r), s| (l.min(s.left), r.max(s.right)));
+            spans.push(if line.rtl { (l - 5.0, l) } else { (r, r + 5.0) });
         }
         spans.sort_by(|x, y| x.0.total_cmp(&y.0));
         let mut all: Vec<(f32, f32)> = vec![];
@@ -964,7 +1228,7 @@ fn marked(g: &Galley, boxes: &[Arc<[(f32, f32)]>], sel: Range<usize>) -> Vec<Rec
                 _ => all.push(s),
             }
         }
-        out.extend(all.into_iter().map(|(l, r)| Rect::from_min_max(pos2(l, top), pos2(r, bottom))));
+        out.extend(all.into_iter().map(|(l, r)| Rect::from_min_max(pos2(l, row.pos.y), pos2(r, row.pos.y + row.size.y))));
     }
     out
 }
@@ -972,6 +1236,7 @@ fn marked(g: &Galley, boxes: &[Arc<[(f32, f32)]>], sel: Range<usize>) -> Vec<Rec
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::{Context, Event, Key, Modifiers, PointerButton, Pos2};
 
     /// Lays out `text` in a box 300 wide.
     fn laid(text: &str, looks: Looks) -> (Arc<Galley>, Extra) {
@@ -1004,40 +1269,56 @@ mod tests {
         let text = "שלום Dan, נפגש ב-12:30\nok";
         let (g, extra) = laid(text, Looks::default());
         assert_eq!(rows(&g).join("\n"), text);
-        assert_eq!(extra.boxes[0].len(), text.lines().next().unwrap().chars().count());
+        let line = &extra.rows[0];
+        assert!(line.rtl && line.all.len() == text.lines().next().unwrap().chars().count());
+        let caret = |i: usize, next: bool| super::caret(&g, &extra.rows, CCursor { index: CharIndex(i), prefer_next_row: next });
         // the first letter is at the right, and so is the cursor before it
-        let (r, x) = caret(&g, CCursor::new(0));
+        let (r, x, _) = caret(0, true);
         assert!(r == 0 && (x - 300.0).abs() < 1.0, "{x}");
-        assert!(caret(&g, CCursor::new(1)).1 < x);
+        assert!(caret(1, true).1 < x);
         // an English word in it goes the other way
-        assert!(caret(&g, CCursor::new(6)).1 > caret(&g, CCursor::new(5)).1);
-        // clicking on each place gives it back
-        for i in 1..4 {
-            let (r, x) = caret(&g, CCursor::new(i));
-            assert_eq!(cursor_at(&g, vec2(x, g.rows[r].pos.y + 5.0)).index.0, i);
+        assert!(caret(6, true).1 > caret(5, true).1);
+        // where the two meet, the cursor is with one letter or the other: "Dan" is between 5 and 8
+        assert!(caret(5, false).1 > caret(7, true).1 && caret(5, true).1 < caret(6, true).1);
+        assert_eq!((caret(5, false).2, caret(5, true).2), (true, false));
+        // a click on each letter's sides
+        for s in &line.all {
+            let at = |x: f32| cursor_at(&g, &extra.rows, vec2(x, g.rows[0].pos.y + 5.0));
+            let (l, r) = (at(s.left + 0.1), at(s.right - 0.1));
+            assert_eq!((l.index.0, r.index.0), if s.rtl { (s.to, s.from) } else { (s.from, s.to) });
+            // and there it's shown
+            assert!((super::caret(&g, &extra.rows, l).1 - s.left).abs() < 0.01 && (super::caret(&g, &extra.rows, r).1 - s.right).abs() < 0.01);
         }
     }
 
+    /// It's to the left or to the right of its place: never over the letter it belongs to.
     #[test]
-    fn the_caret_is_beside_what_was_typed() {
-        let at = |text: &str| {
+    fn the_caret_is_beside_its_letter() {
+        // with the letter before the cursor (as after typing it), and with the one after it
+        let at = |text: &str, next: bool| {
             let (g, extra) = laid(text, Looks::default());
-            (0..=text.chars().count()).map(|i| if leans_left(&g, &extra, CCursor::new(i)) { '<' } else { '>' }).collect::<String>()
+            (0..=text.chars().count()).map(|i| if caret(&g, &extra.rows, CCursor { index: CharIndex(i), prefer_next_row: next }).2 { '<' } else { '>' }).collect::<String>()
         };
-        assert_eq!(at("לוי"), "<<<<");
-        assert_eq!(at("abc"), ">>>>");
+        for next in [false, true] {
+            assert_eq!(at("לוי", next), "<<<<");
+            assert_eq!(at("abc", next), ">>>>");
+            // a line with nothing on it yet goes on like the one before
+            assert_eq!(at("לוי\n", next), "<<<<<");
+            assert_eq!(at("ל\nab", next), "<<>>>");
+        }
         // an English line with a Hebrew word in it, and the other way round
-        assert_eq!(at("a לוי"), ">><<<>");
-        assert_eq!(at("י ab"), "<<>><");
-        // a line with nothing on it yet goes on like the one before
-        assert_eq!(at("לוי\n"), "<<<<<");
-        assert_eq!(at("ל\nab"), "<<>>>");
+        assert_eq!((at("a לוי", false), at("a לוי", true)), (">>><<<".into(), ">><<<<".into()));
+        assert_eq!((at("י ab", false), at("י ab", true)), ("<<<>>".into(), "<<>>>".into()));
     }
 
     #[test]
     fn long_text_goes_on_the_next_row() {
         let text = "מילה ".repeat(40);
-        let (g, _) = laid(&text, Looks::default());
+        let (g, extra) = laid(&text, Looks::default());
+        assert!(extra.rows.len() == g.rows.len() && extra.rows.iter().all(|r| r.all.iter().all(|s| s.right <= 300.5)));
+        // down and up again, and past the ends
+        let (r, x, _) = caret(&g, &extra.rows, CCursor::new(5));
+        assert!(nearest(&g, &extra.rows, r + 1, x).index.0 > 5);
         assert!(g.rows.len() > 3);
         assert_eq!(rows(&g).concat(), text);
         // a word that's too long is cut
@@ -1046,18 +1327,55 @@ mod tests {
         assert!(g.rows.len() > 2, "{:?}", rows(&g));
         assert!(g.rect.width() <= 301.0);
         assert_eq!(rows(&g).concat(), text);
-        // down and up again, and past the ends
-        let (r, x) = caret(&g, CCursor::new(5));
-        assert_eq!(nearest(&g, r + 1, x).index.0 > 5, true);
+        // an emoji isn't
+        let text = format!("א {}", "👍🏽".repeat(60));
+        let (g, _) = laid(&text, Looks::default());
+        assert!(g.rows.len() > 2 && rows(&g).iter().all(|r| !r.starts_with('🏽')), "{:?}", rows(&g));
+    }
+
+    /// Where English words of a Hebrew paragraph go on in the next row, the comma after them is still
+    /// with them.
+    #[test]
+    fn rows_know_their_paragraph() {
+        let text = format!("אמר {}hello, world, bye", "מילה ".repeat(8));
+        let (g, extra) = laid(&text, Looks::default());
+        let end = text.chars().count();
+        let (r, x, _) = caret(&g, &extra.rows, CCursor::new(end));
+        let first = row_starts(&g)[r].0;
+        assert!(r > 0 && first < end, "{:?}", rows(&g));
+        let row: String = text.chars().skip(first).collect();
+        // the row's own letters go from left to right, whatever is between them
+        let all = &extra.rows[r].all;
+        assert!(all.iter().filter(|s| !s.rtl).count() > 2 && all.windows(2).filter(|w| !w[0].rtl && !w[1].rtl).all(|w| w[0].right <= w[1].left + 0.1), "{row}: {all:?}");
+        assert!((x - all.iter().map(|s| s.right).fold(0.0, f32::max)).abs() < 0.5, "{row}");
+    }
+
+    /// Letters of several sizes: each one's place is where it's drawn.
+    #[test]
+    fn mixed_formats() {
+        let f = |size: f32| TextFormat::simple(FontId::proportional(size), Color32::WHITE);
+        let text = "אבג Dan דה";
+        let chars: Vec<u16> = (0..text.chars().count()).map(|i| u16::from(i % 5 > 2)).collect();
+        let looks = || Looks { formats: vec![f(13.0), f(26.0)], chars: chars.clone(), base: Some(f(13.0)), ..Default::default() };
+        let (g, extra) = laid(text, looks());
+        let line = &extra.rows[0].all;
+        assert_eq!(line.len(), chars.len());
+        let mut sorted: Vec<(f32, f32)> = line.iter().map(|s| (s.left, s.right)).collect();
+        sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert!(sorted.windows(2).all(|w| (w[0].1 - w[1].0).abs() < 0.1), "side by side: {sorted:?}");
+        assert!((sorted[0].0 - g.rows[0].pos.x).abs() < 0.1 && (sorted.last().unwrap().1 - 300.0).abs() < 1.0);
+        // the big ones are wider
+        let w = |i: usize| line[i].right - line[i].left;
+        assert!(w(8) > w(7) * 0.9 && w(4) > 8.0 && line[4].from == 4, "{line:?}");
     }
 
     #[test]
     fn lists_quotes_and_alignment() {
         let l = Line { indent: 55.0, hang: 4, ..Default::default() };
-        let (g, _) = laid("  • a long item that goes on for more than a single row of the box", Looks { lines: vec![l], ..Default::default() });
+        let (g, extra) = laid("  • a long item that goes on for more than a single row of the box", Looks { lines: vec![l], ..Default::default() });
         assert!(g.rows.len() == 2);
         // its text starts at the indent on both rows, the bullet is before that
-        assert!((caret(&g, CCursor::new(4)).1 - 55.0).abs() < 1.0);
+        assert!((caret(&g, &extra.rows, CCursor::new(4)).1 - 55.0).abs() < 1.0);
         assert!((g.rows[1].pos.x - 55.0).abs() < 1.0);
         let (g, extra) = laid("mid\nright\nquote\nולמה", Looks { lines: vec![Line { align: Some(Align::Center), ..Default::default() }, Line { align: Some(Align::Max), ..Default::default() }, Line { quote: 1, ..Default::default() }, Line { quote: 2, ..Default::default() }], ..Default::default() });
         let w = |r: usize| g.rows[r].size.x;
@@ -1065,7 +1383,8 @@ mod tests {
         assert!((g.rows[2].pos.x - QUOTE).abs() < 1.0);
         // one for each quote; next to Hebrew they're on the right
         assert_eq!(extra.bars.iter().map(|b| b.left().round()).collect::<Vec<_>>(), [5.0, 294.0, 281.0]);
-        assert!((caret(&g, CCursor::new(16)).1 - (300.0 - 2.0 * QUOTE)).abs() < 1.0, "{:?}", caret(&g, CCursor::new(16)));
+        let at = caret(&g, &extra.rows, CCursor::new(16));
+        assert!((at.1 - (300.0 - 2.0 * QUOTE)).abs() < 1.0, "{at:?}");
     }
 
     #[test]
@@ -1074,7 +1393,7 @@ mod tests {
         let (i, r) = extra.pictures[0];
         assert_eq!(i, 1);
         assert!((r.width() - 100.0).abs() < 0.1 && g.rows[0].size.y >= 60.0);
-        assert!((caret(&g, CCursor::new(2)).1 - caret(&g, CCursor::new(1)).1 - 100.0).abs() < 1.5);
+        assert!((caret(&g, &extra.rows, CCursor::new(2)).1 - caret(&g, &extra.rows, CCursor::new(1)).1 - 100.0).abs() < 1.5);
         // too wide: smaller
         let (_, extra) = laid("\u{fffc}", Looks { pictures: vec![(0, vec2(600.0, 200.0))], ..Default::default() });
         assert_eq!(extra.pictures[0].1.size(), vec2(300.0, 100.0));
@@ -1099,20 +1418,443 @@ mod tests {
         assert_eq!(g.rows[0].glyphs[0].pos.y, g.rows[0].glyphs[1].pos.y);
     }
 
+    fn context() -> Context {
+        let ctx = Context::default();
+        crate::theme::setup_fonts(&ctx);
+        ctx
+    }
+
+    /// A text box 300 wide, and what's done in it.
+    struct Typing {
+        ctx: Context,
+        text: String,
+        multiline: bool,
+        time: f64,
+        rect: Rect,
+        id: egui::Id,
+        caret: Option<Rect>,
+        marks: Vec<Rect>,
+        wake: f64,
+    }
+
+    impl Typing {
+        fn new(text: &str, multiline: bool) -> Typing {
+            let mut t = Typing { ctx: context(), text: text.into(), multiline, time: 0.0, rect: Rect::NOTHING, id: egui::Id::NULL, caret: None, marks: vec![], wake: 0.0 };
+            t.frame(vec![]);
+            t.ctx.memory_mut(|m| m.request_focus(t.id));
+            t.frame(vec![]);
+            t
+        }
+
+        fn frame(&mut self, events: Vec<Event>) {
+            self.time += 0.02;
+            let input = egui::RawInput { time: Some(self.time), events, screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 400.0))), ..Default::default() };
+            let (text, multiline) = (&mut self.text, self.multiline);
+            let mut looks = None;
+            let mut seen = None;
+            let mut out = self.ctx.run_ui(input, |ui| {
+                let r = text_edit(ui, text, crate::theme::font(15.0), multiline, "box", |t| t.frame(egui::Frame::NONE).margin(egui::Margin::ZERO).desired_width(300.0));
+                seen = Some((r.rect, r.id));
+                looks = Some((ui.visuals().text_cursor.stroke.color, ui.visuals().selection.bg_fill));
+            });
+            out.textures_delta.clear();
+            (self.rect, self.id) = seen.unwrap();
+            let (line, fill) = looks.unwrap();
+            fn flat(s: &egui::Shape, all: &mut Vec<(Rect, Color32)>) {
+                match s {
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| flat(s, all)),
+                    egui::Shape::Rect(r) => all.push((r.rect, r.fill)),
+                    _ => {}
+                }
+            }
+            let mut all = vec![];
+            out.shapes.iter().for_each(|s| flat(&s.shape, &mut all));
+            self.caret = all.iter().find(|r| r.1 == line && r.0.width() < 4.0).map(|r| r.0);
+            self.marks = all.iter().filter(|r| r.1 == fill).map(|r| r.0).collect();
+            self.wake = out.viewport_output.values().map(|v| v.repaint_delay.as_secs_f64()).fold(f64::INFINITY, f64::min);
+        }
+
+        fn keys(&mut self, key: Key, modifiers: Modifiers, times: usize) {
+            for _ in 0..times {
+                self.frame(vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }]);
+            }
+        }
+
+        fn write(&mut self, s: &str) {
+            for c in s.chars() {
+                self.frame(vec![Event::Text(c.to_string())]);
+            }
+        }
+
+        fn mouse(&mut self, at: Pos2, pressed: bool, modifiers: Modifiers) {
+            self.frame(vec![Event::PointerMoved(at), Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers }]);
+        }
+
+        fn click(&mut self, at: Pos2) {
+            self.time += 5.0;
+            self.mouse(at, true, Modifiers::NONE);
+            self.mouse(at, false, Modifiers::NONE);
+        }
+
+        fn range(&self) -> CCursorRange {
+            egui::TextEdit::load_state(&self.ctx, self.id).unwrap().cursor.char_range().unwrap()
+        }
+
+        fn at(&self) -> usize {
+            self.range().primary.index.0
+        }
+
+        fn selected(&self) -> String {
+            self.range().slice_str(&self.text).to_string()
+        }
+
+        /// Where the text is now.
+        fn laid(&self) -> (Arc<Galley>, Vec<Arc<Signs>>) {
+            // (somewhere else: a box that isn't shown for a frame loses the focus)
+            let mut got = None;
+            let mut out = context().run_ui(Default::default(), |ui| {
+                let mut extra = Extra::default();
+                let g = lay(ui, &self.text, &crate::theme::font(15.0), Color32::WHITE, 300.0, self.multiline, &Looks::default(), &mut extra);
+                got = Some((g, extra.rows));
+            });
+            out.textures_delta.clear();
+            got.unwrap()
+        }
+
+        /// The left and right edge on screen of the first `what` in the text.
+        fn edges(&self, what: &str) -> (f32, f32) {
+            let from = self.text[..self.text.find(what).unwrap()].chars().count();
+            let (g, lines) = self.laid();
+            let all = marked(&g, &lines, from..from + what.chars().count());
+            assert_eq!(all.len(), 1, "{what}");
+            (all[0].left() + self.rect.left(), all[0].right() + self.rect.left())
+        }
+
+        /// Whether the caret is right beside this place, on its right or on its left.
+        fn beside(&self, x: f32, right: bool) -> bool {
+            let c = self.caret.expect("a caret");
+            (if right { c.left() } else { c.right() } - x).abs() < 1.1
+        }
+    }
+
+    #[test]
+    fn the_cursor_is_beside_what_was_typed() {
+        let mut t = Typing::new("", false);
+        t.write("לוי");
+        assert_eq!(t.text, "לוי");
+        // at the right side of the box, and the caret at the left of the last letter, not on it
+        assert!((t.edges("לוי").1 - t.rect.right()).abs() < 1.0);
+        assert!(t.beside(t.edges("י").0, false), "{:?}", t.caret);
+        t.write(" Dan");
+        assert!(t.beside(t.edges("n").1, true), "after an English word it's at its right");
+        t.write(" ");
+        assert!(t.beside(t.edges("Dan ").0, false), "and after a space the Hebrew goes on at its left");
+        t.write("כן");
+        assert!(t.beside(t.edges("ן").0, false));
+        assert_eq!(t.text, "לוי Dan כן");
+        // the same in an English line
+        let mut t = Typing::new("", false);
+        t.write("Hi דן");
+        assert!((t.edges("Hi").0 - t.rect.left()).abs() < 1.0);
+        assert!(t.beside(t.edges("ן").0, false));
+        t.write("!");
+        assert!(t.beside(t.edges("!").1, true));
+    }
+
     #[test]
     fn arrows_go_where_they_point() {
-        let (g, _) = laid("אב cd\nx", Looks::default());
-        // from the right end leftwards: א, ב, the space, then cd from its right side
-        let mut at = CCursor::new(0);
-        let mut seen = vec![];
-        for _ in 0..5 {
-            at = sideways(&g, at, false, 7);
-            seen.push(at.index.0);
+        for text in ["אב cd הו", "ab גד ef", "שלום (Dan) 12:30, טוב? 🎉 כן", "א👍🏽ב ❤️ c", "אב"] {
+            let mut t = Typing::new(text, false);
+            t.keys(Key::Home, Modifiers::NONE, 1);
+            let start = t.caret.unwrap().center().x;
+            let away = if crate::bidi::starts_rtl(text) { (Key::ArrowLeft, Key::ArrowRight) } else { (Key::ArrowRight, Key::ArrowLeft) };
+            let signs = text.graphemes(true).count();
+            // over one letter at a time, to the other side …
+            let mut seen = vec![start];
+            for _ in 0..signs {
+                t.keys(away.0, Modifiers::NONE, 1);
+                seen.push(t.caret.unwrap().center().x);
+            }
+            let one_way = |v: &[f32]| v.windows(2).all(|w| if away.0 == Key::ArrowRight { w[1] > w[0] + 0.9 } else { w[1] < w[0] - 0.9 });
+            assert!(one_way(&seen), "{text}: {seen:?}");
+            let (l, r) = if away.0 == Key::ArrowRight { (start, seen[signs]) } else { (seen[signs], start) };
+            let wide = t.edges(text);
+            assert!((l - wide.0).abs() < 2.5 && (r - wide.1).abs() < 2.5, "{text}: from side to side, {l} {r} {wide:?}");
+            // … and back
+            let mut back = vec![seen[signs]];
+            for _ in 0..signs {
+                t.keys(away.1, Modifiers::NONE, 1);
+                back.push(t.caret.unwrap().center().x);
+            }
+            back.reverse();
+            assert!(one_way(&back), "{text}: {back:?}");
+            // never into an emoji
+            let edges: Vec<usize> = text.graphemes(true).scan(0, |n, g| { *n += g.chars().count(); Some(*n) }).collect();
+            assert!(t.at() == 0 || edges.contains(&t.at()), "{text}: {}", t.at());
         }
-        assert_eq!(seen[..2], [1, 2]);
-        assert!(seen.windows(2).all(|w| w[0] != w[1]));
-        // and on to the next row
-        let end = nearest(&g, 0, 0.0);
-        assert_eq!(caret(&g, sideways(&g, end, false, 7)).0, 1);
+    }
+
+    #[test]
+    fn an_english_word_in_a_hebrew_line_can_be_changed() {
+        let mut t = Typing::new("שלום Dan עולם", true);
+        // the keyboard: from the end of the line over עולם, and over Dan
+        t.keys(Key::End, Modifiers::NONE, 1);
+        t.keys(Key::ArrowRight, Modifiers::NONE, 5 + 3);
+        assert!(t.beside(t.edges("n").1, true) && t.at() == 8, "{}", t.at());
+        t.write("ny");
+        assert_eq!(t.text, "שלום Danny עולם");
+        assert!(t.beside(t.edges("Danny").1, true), "it's still at the right of the word");
+        // the mouse: a click at each side of the word
+        let y = t.rect.center().y;
+        t.click(pos2(t.edges("y").1 - 1.0, y));
+        assert_eq!(t.at(), 10);
+        t.write("s");
+        assert_eq!(t.text, "שלום Dannys עולם");
+        t.click(pos2(t.edges("D").0 + 1.0, y));
+        assert_eq!(t.at(), 5);
+        t.write(">");
+        assert_eq!(t.text, "שלום >Dannys עולם");
+        // beside the text: its start and its end
+        t.click(pos2(t.rect.left() + 2.0, y));
+        assert_eq!(t.at(), t.text.chars().count());
+        // on each letter's sides
+        let (g, lines) = t.laid();
+        for s in &lines[0].all {
+            let (l, r) = (nearest(&g, &lines, 0, s.left + 0.1), nearest(&g, &lines, 0, s.right - 0.1));
+            let want = if s.rtl { (s.to, s.from) } else { (s.from, s.to) };
+            assert_eq!((l.index.0, r.index.0), want);
+            // and there it's shown
+            assert!((caret(&g, &lines, l).1 - s.left).abs() < 0.01 && (caret(&g, &lines, r).1 - s.right).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn selecting() {
+        let mut t = Typing::new("שלום Dan עולם", true);
+        t.keys(Key::Home, Modifiers::NONE, 1);
+        t.keys(Key::ArrowLeft, Modifiers::SHIFT, 4);
+        assert_eq!(t.selected(), "שלום");
+        assert_eq!(t.marks.len(), 1);
+        let word = t.edges("שלום");
+        assert!((t.marks[0].left() - word.0).abs() < 1.1 && (t.marks[0].right() - word.1).abs() < 1.1);
+        // letting go of it: to the side the key points at
+        t.keys(Key::ArrowLeft, Modifiers::NONE, 1);
+        assert!(t.range().is_empty() && t.at() == 4 && t.marks.is_empty());
+        // a double click takes a word, a triple click the line
+        let y = t.rect.center().y;
+        let (l, r) = t.edges("Dan");
+        let mid = pos2((l + r) / 2.0, y);
+        t.click(mid);
+        t.time -= 5.0;
+        t.click(mid);
+        assert_eq!(t.selected().trim(), "Dan");
+        t.time -= 5.0;
+        t.click(mid);
+        assert_eq!(t.selected(), t.text);
+        // dragging from one side of the box to the other takes all of it
+        t.time += 5.0;
+        t.mouse(pos2(t.rect.right() - 1.0, y), true, Modifiers::NONE);
+        for k in 1..=4 {
+            t.frame(vec![Event::PointerMoved(pos2(t.rect.right() - 1.0 - k as f32 * 74.0, y))]);
+        }
+        t.mouse(pos2(t.rect.left() + 1.0, y), false, Modifiers::NONE);
+        assert_eq!(t.selected(), t.text);
+        // Ctrl+arrow goes by words, the way it points
+        t.keys(Key::Home, Modifiers::NONE, 1);
+        t.keys(Key::ArrowLeft, Modifiers::CTRL | Modifiers::COMMAND, 1);
+        assert!(t.at() == 4 || t.at() == 5, "{}", t.at());
+        // typing replaces it
+        t.keys(Key::A, Modifiers::CTRL | Modifiers::COMMAND, 1);
+        t.write("כ");
+        assert_eq!(t.text, "כ");
+    }
+
+    /// A double click takes the word that's under the pointer, on any part of it, and that one only.
+    #[test]
+    fn a_double_click_takes_one_word() {
+        for (text, words) in [
+            ("שלום Dan עולם", &["שלום", "Dan", "עולם"][..]),
+            ("hello big world", &["hello", "big", "world"]),
+            ("a b ג ד", &["a", "b", "ג", "ד"]),
+            ("ראו (12.5) Danny's 👍🏽", &["ראו", "12.5", "Danny's", "👍🏽"]),
+            ("one,two", &["one", ",", "two"]),
+        ] {
+            for multiline in [false, true] {
+                let mut t = Typing::new(text, multiline);
+                let y = t.rect.center().y;
+                for w in words {
+                    let (l, r) = t.edges(w);
+                    for x in [l + 0.4, (l + r) / 2.0, r - 0.4] {
+                        let at = pos2(x, y);
+                        t.click(at);
+                        assert!(t.range().is_empty(), "one click only puts the cursor there");
+                        // the same while the button is down and after it
+                        t.mouse(at, true, Modifiers::NONE);
+                        assert_eq!(t.selected(), *w, "{text}: {x} of {l}..{r}, pressed");
+                        t.frame(vec![]);
+                        assert_eq!(t.selected(), *w, "{text}: held");
+                        t.mouse(at, false, Modifiers::NONE);
+                        assert_eq!(t.selected(), *w, "{text}: let go of");
+                        t.frame(vec![]);
+                        assert_eq!(t.selected(), *w, "{text}: afterwards");
+                        // the third takes the line, and so does another one
+                        for _ in 0..2 {
+                            t.mouse(at, true, Modifiers::NONE);
+                            assert_eq!(t.selected(), text);
+                            t.mouse(at, false, Modifiers::NONE);
+                            assert_eq!(t.selected(), text);
+                        }
+                    }
+                }
+                // beside the text: its last word
+                let far = if crate::bidi::starts_rtl(text) { t.rect.left() + 1.0 } else { t.rect.right() - 1.0 };
+                t.click(pos2(far, y));
+                t.time -= 5.0;
+                t.click(pos2(far, y));
+                assert_eq!(t.selected(), *words.last().unwrap());
+                // somewhere else: a click of its own
+                t.click(pos2(t.edges(words[0]).0 + 0.4, y));
+                t.time -= 5.0;
+                t.click(pos2(t.edges(words[1]).0 + 0.4, y));
+                assert!(t.range().is_empty());
+                // much later: too
+                t.click(pos2(t.edges(words[1]).0 + 0.4, y));
+                assert!(t.range().is_empty());
+            }
+        }
+        // typing goes on at the right place, and an empty box or row has no words
+        let mut t = Typing::new("hello big world", false);
+        let at = pos2(t.edges("big").0 + 0.4, t.rect.center().y);
+        t.click(at);
+        t.time -= 5.0;
+        t.click(at);
+        t.write("small");
+        assert_eq!(t.text, "hello small world");
+        for text in ["", "ab\n", "\nab", "אב\n"] {
+            let mut t = Typing::new(text, true);
+            let (g, _) = t.laid();
+            let r = g.rows.iter().position(|r| r.glyphs.is_empty()).unwrap();
+            let at = pos2(t.rect.center().x, t.rect.top() + g.rows[r].rect().center().y);
+            for _ in 0..3 {
+                t.click(at);
+                t.time -= 5.0;
+                assert!(t.range().is_empty(), "{text:?}: {:?}", t.selected());
+            }
+        }
+    }
+
+    /// Dragging on from a double click takes whole words, to both sides.
+    #[test]
+    fn dragging_on_takes_whole_words() {
+        for (text, words) in [("שלום Dan עולם טוב", ["שלום", "Dan", "עולם", "טוב"]), ("hello big old world", ["hello", "big", "old", "world"])] {
+            let mut t = Typing::new(text, false);
+            let y = t.rect.center().y;
+            let mid = |t: &Typing, w: &str| { let (l, r) = t.edges(w); pos2((l + r) / 2.0, y) };
+            let (a, b, c, d) = (mid(&t, words[0]), mid(&t, words[1]), mid(&t, words[2]), mid(&t, words[3]));
+            t.click(b);
+            t.mouse(b, true, Modifiers::NONE);
+            assert_eq!(t.selected(), words[1]);
+            // (in steps: egui only drags once it has moved enough)
+            let go = |t: &mut Typing, from: Pos2, to: Pos2| (1..=4).for_each(|k| t.frame(vec![Event::PointerMoved(from + (to - from) * (k as f32 / 4.0))]));
+            go(&mut t, b, d);
+            assert_eq!(t.selected(), words[1..].join(" "));
+            assert_eq!(t.at(), text.chars().count(), "the cursor is at the side the pointer is on");
+            go(&mut t, d, c);
+            assert_eq!(t.selected(), words[1..3].join(" "));
+            go(&mut t, c, a);
+            assert_eq!(t.selected(), words[..2].join(" "));
+            assert_eq!(t.at(), 0);
+            t.mouse(a, false, Modifiers::NONE);
+            assert_eq!(t.selected(), words[..2].join(" "));
+            t.frame(vec![]);
+            assert_eq!(t.selected(), words[..2].join(" "));
+            // an ordinary drag still goes by letters
+            t.time += 5.0;
+            let from = pos2(t.edges(words[0]).0 + 0.4, y);
+            let to = pos2(t.edges(words[0]).1 - 0.4, y);
+            t.mouse(from, true, Modifiers::NONE);
+            go(&mut t, from, to);
+            t.mouse(to, false, Modifiers::NONE);
+            assert_eq!(t.selected(), words[0]);
+            // and Shift with a click goes from where the cursor is
+            t.click(pos2(t.edges(words[1]).0 + 0.4, y));
+            t.frame(vec![Event::ModifiersChanged(Modifiers::SHIFT)]);
+            t.click(pos2(t.edges(words[1]).1 - 0.4, y));
+            assert_eq!(t.selected(), words[1]);
+        }
+    }
+
+    #[test]
+    fn up_and_down() {
+        let text = "מילה ועוד מילה ".repeat(12) + "\nEnglish\n\nסוף";
+        let mut t = Typing::new(&text, true);
+        let (g, lines) = t.laid();
+        assert!(g.rows.len() > 5 && lines.len() == g.rows.len());
+        assert_eq!(g.rows.iter().map(|r| r.glyphs.iter().map(|g| g.chr).collect::<String>() + if r.ends_with_newline { "\n" } else { "" }).collect::<String>(), text);
+        assert!(lines.iter().flat_map(|l| &l.all).all(|s| s.right <= 300.5));
+        // up and down keep to their place
+        t.keys(Key::Home, Modifiers::CTRL | Modifiers::COMMAND, 1);
+        t.keys(Key::ArrowLeft, Modifiers::NONE, 3);
+        let x = t.caret.unwrap().center().x;
+        for _ in 0..3 {
+            let y = t.caret.unwrap().center().y;
+            t.keys(Key::ArrowDown, Modifiers::NONE, 1);
+            let c = t.caret.unwrap().center();
+            assert!((c.x - x).abs() < 9.0 && c.y > y + 5.0, "{c:?} {x} {y}");
+        }
+        t.keys(Key::ArrowUp, Modifiers::NONE, 3);
+        assert_eq!(t.at(), 3);
+        // over the end of a row to the next one, and back
+        let first: usize = g.rows[0].glyphs.len();
+        t.keys(Key::ArrowLeft, Modifiers::NONE, first - 3);
+        assert!(t.at() == first && (t.caret.unwrap().right() - t.rect.right()).abs() < 2.5, "{} {:?}", t.at(), t.caret);
+        t.keys(Key::ArrowRight, Modifiers::NONE, 1);
+        assert_eq!(t.at(), first - 1);
+        // to the very end
+        t.keys(Key::ArrowDown, Modifiers::NONE, g.rows.len());
+        assert_eq!(t.at(), text.chars().count());
+        // a selection over several rows marks all of them
+        t.keys(Key::A, Modifiers::CTRL | Modifiers::COMMAND, 1);
+        assert_eq!(t.marks.len(), g.rows.len(), "{:?}", t.marks);
+        assert!(t.marks[1].width() > 200.0);
+        // a word that's too long is cut
+        let t = Typing::new(&format!("א {}", "x".repeat(200)), true);
+        let (g, _) = t.laid();
+        assert!(g.rows.len() > 3 && g.rect.width() <= 301.0);
+    }
+
+    #[test]
+    fn emoji_are_one_sign() {
+        let mut t = Typing::new("היי 👍🏽❤️", false);
+        t.keys(Key::End, Modifiers::NONE, 1);
+        t.keys(Key::Backspace, Modifiers::NONE, 1);
+        assert_eq!(t.text, "היי 👍🏽");
+        t.keys(Key::Backspace, Modifiers::NONE, 1);
+        assert_eq!(t.text, "היי ");
+        // in English text too
+        let mut t = Typing::new("a👨‍👩‍👧b", false);
+        t.keys(Key::Home, Modifiers::NONE, 1);
+        t.keys(Key::ArrowRight, Modifiers::NONE, 2);
+        assert_eq!(t.at(), 6);
+        t.keys(Key::ArrowLeft, Modifiers::NONE, 1);
+        assert_eq!(t.at(), 1);
+        t.keys(Key::Delete, Modifiers::NONE, 1);
+        assert_eq!(t.text, "ab");
+        // vowel points go one by one
+        let mut t = Typing::new("שָׁ", false);
+        t.keys(Key::End, Modifiers::NONE, 1);
+        t.keys(Key::Backspace, Modifiers::NONE, 1);
+        assert_eq!(t.text.chars().count(), 2);
+    }
+
+    /// A box that only blinks doesn't keep the app busy.
+    #[test]
+    fn nothing_to_do() {
+        for text in ["שלום Dan", "Dan"] {
+            let mut t = Typing::new(text, false);
+            t.keys(Key::ArrowLeft, Modifiers::NONE, 2);
+            (0..5).for_each(|_| t.frame(vec![]));
+            assert!(t.wake > 0.1, "{text}: {}", t.wake);
+        }
     }
 }

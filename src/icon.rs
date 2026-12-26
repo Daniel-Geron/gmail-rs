@@ -1,35 +1,50 @@
-//! The app icon, drawn in code (no image files or decoders needed), in the Windows 11
-//! "Fluent" style: a soft-shaded envelope with a letter coming out of it, lit from the top,
-//! with a faint shadow under it.
+//! The app icon, drawn in code (no image files or decoders needed): a white envelope on a
+//! rounded tile that goes from orange through red and pink to purple.
 
-fn seg_dist(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
-    let (dx, dy) = (bx - ax, by - ay);
-    let t = (((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
-    ((px - ax - t * dx).powi(2) + (py - ay - t * dy).powi(2)).sqrt()
-}
-
-/// Signed distance to a rounded rectangle (negative inside).
-fn rrect(x: f32, y: f32, l: f32, t: f32, r: f32, b: f32, rad: f32) -> f32 {
-    let (cx, cy) = ((l + r) / 2.0, (t + b) / 2.0);
-    let (hx, hy) = ((r - l) / 2.0 - rad, (b - t) / 2.0 - rad);
-    let (qx, qy) = ((x - cx).abs() - hx, (y - cy).abs() - hy);
+/// Signed distance to a rounded rectangle (negative inside) that's centered on 32×32, given by
+/// its left and top edge.
+fn rrect(x: f32, y: f32, left: f32, top: f32, rad: f32) -> f32 {
+    let (qx, qy) = ((x - 32.0).abs() - (32.0 - left - rad), (y - 32.0).abs() - (32.0 - top - rad));
     (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - rad
 }
 
-fn lerp(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
-    let t = t.clamp(0.0, 1.0);
-    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+/// 1 inside a shape, fading to 0 over `blur` around its edge.
+fn soft(d: f32, blur: f32) -> f32 {
+    let t = (0.5 - d / blur).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 fn rgb(c: u32) -> [f32; 3] {
-    [((c >> 16) & 255) as f32, ((c >> 8) & 255) as f32, (c & 255) as f32]
+    [16, 8, 0].map(|s| ((c >> s) & 255) as f32 / 255.0)
+}
+
+fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * t.clamp(0.0, 1.0))
+}
+
+/// A color in OKLab. Colors are mixed there because they stay bright on the way from one to the
+/// other; in RGB they turn grayish.
+fn lab(c: u32) -> [f32; 3] {
+    let [r, g, b] = rgb(c).map(|v| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) });
+    let l = (0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b).cbrt();
+    let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
+    let s = (0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b).cbrt();
+    [0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s, 1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s, 0.025_904_037 * l + 0.782_771_77 * m - 0.808_675_77 * s]
+}
+
+/// The RGB of a color in OKLab.
+fn unlab([k, u, v]: [f32; 3]) -> [f32; 3] {
+    let l = (k + 0.396_337_78 * u + 0.215_803_76 * v).powi(3);
+    let m = (k - 0.105_561_346 * u - 0.063_854_17 * v).powi(3);
+    let s = (k - 0.089_484_18 * u - 1.291_485_5 * v).powi(3);
+    let linear = [4.076_741_7 * l - 3.307_711_6 * m + 0.230_969_94 * s, -1.268_438 * l + 2.609_757_4 * m - 0.341_319_4 * s, -0.004_196_086_3 * l - 0.703_418_6 * m + 1.707_614_7 * s];
+    linear.map(|v| if v <= 0.003_130_8 { v.max(0.0) * 12.92 } else { 1.055 * v.min(1.0).powf(1.0 / 2.4) - 0.055 })
 }
 
 /// Paints `c` at opacity `a` over the pixel.
 fn over(px: &mut [f32; 4], c: [f32; 3], a: f32) {
-    let a = a.clamp(0.0, 1.0);
     let out_a = a + px[3] * (1.0 - a);
-    if out_a <= 0.0 {
+    if a <= 0.0 || out_a <= 0.0 {
         return;
     }
     for i in 0..3 {
@@ -38,97 +53,53 @@ fn over(px: &mut [f32; 4], c: [f32; 3], a: f32) {
     px[3] = out_a;
 }
 
-/// RGBA pixels of a `size`×`size` icon (hard edges: [`smooth`] supersamples it).
-pub fn rgba(size: usize) -> (Vec<u8>, u32, u32) {
-    let k = 64.0 / size as f32; // work in 64-unit design coordinates
-    let mut out = vec![0u8; size * size * 4];
-    // the envelope's box and the point where its front flaps meet
-    let (el, et, er, eb, erad) = (5.0, 25.0, 59.0, 57.0, 6.0);
-    let (vx, vy) = (32.0, 45.0);
-    for y in 0..size {
-        for x in 0..size {
-            let (fx, fy) = ((x as f32 + 0.5) * k, (y as f32 + 0.5) * k);
-            let mut p = [0.0f32; 4];
-            // soft shadow under the envelope
-            let sd = rrect(fx, fy, el + 1.0, et + 4.0, er - 1.0, eb + 3.0, erad + 2.0);
-            if sd < 3.0 {
-                over(&mut p, [0.0; 3], 0.22 * (1.0 - (sd + 1.0) / 4.0).clamp(0.0, 1.0));
-            }
-            let in_env = rrect(fx, fy, el, et, er, eb, erad) <= 0.0;
-            // back of the envelope (seen inside, behind the letter): deep red
-            if in_env {
-                over(&mut p, lerp(rgb(0xa5_1d_17), rgb(0xc5_22_1f), (fy - et) / (eb - et)), 1.0);
-            }
-            // the letter: white paper, slightly cooler at the bottom, with three text lines
-            if rrect(fx, fy, 13.0, 7.0, 51.0, 50.0, 3.5) <= 0.0 {
-                let mut c = lerp(rgb(0xff_ff_ff), rgb(0xe6_ea_f0), (fy - 7.0) / 43.0);
-                let line = |y0: f32, x1: f32| (fy - y0).abs() <= 1.4 && fx >= 19.0 && fx <= x1;
-                if line(15.0, 45.0) || line(21.0, 45.0) || line(27.0, 37.0) {
-                    c = rgb(0xb8_c0_cc);
-                }
-                over(&mut p, c, 1.0);
-            }
-            if in_env {
-                // the front: two side flaps and a bottom flap meeting at (vx, vy), each shaded a
-                // little differently so the envelope reads as folded paper
-                let below_left = (fy - et) * (vx - el) >= (fx - el) * (vy - et);
-                let below_right = (fy - et) * (er - vx) >= (er - fx) * (vy - et);
-                if below_left && below_right {
-                    // bottom flap: brightest, lit from the top
-                    over(&mut p, lerp(rgb(0xff_6b_5b), rgb(0xe0_33_28), (fy - vy + 8.0) / (eb - vy + 8.0)), 1.0);
-                } else if below_left || below_right {
-                    let side = if fx < vx { lerp(rgb(0xf2_4b_3e), rgb(0xd2_2a_22), (fy - et) / (eb - et)) } else { lerp(rgb(0xe8_41_36), rgb(0xc4_25_1e), (fy - et) / (eb - et)) };
-                    over(&mut p, side, 1.0);
-                }
-                // a fine light seam where the flaps meet
-                let seam = seg_dist(fx, fy, el + 1.0, et + 1.0, vx, vy).min(seg_dist(fx, fy, er - 1.0, et + 1.0, vx, vy));
-                if seam < 0.9 && fy > et + 2.0 {
-                    over(&mut p, rgb(0xff_b4_a8), 0.55 * (1.0 - seam / 0.9));
-                }
-                // top highlight along the envelope's upper edge
-                if fy < et + 1.6 {
-                    over(&mut p, rgb(0xff_ff_ff), 0.18);
-                }
-            }
-            let o = (y * size + x) * 4;
-            for i in 0..3 {
-                out[o + i] = p[i].round().clamp(0.0, 255.0) as u8;
-            }
-            out[o + 3] = (p[3] * 255.0).round().clamp(0.0, 255.0) as u8;
-        }
-    }
-    (out, size as u32, size as u32)
-}
-
-/// The icon drawn 4× larger and averaged down, for smooth edges.
+/// RGBA pixels of a `size`×`size` icon with smooth edges.
 pub fn smooth(size: usize) -> Vec<u8> {
-    let k = 4;
-    let (big, _, _) = rgba(size * k);
-    let mut out = vec![0u8; size * size * 4];
-    for y in 0..size {
-        for x in 0..size {
-            let mut acc = [0u32; 4];
-            for dy in 0..k {
-                for dx in 0..k {
-                    let i = ((y * k + dy) * size * k + x * k + dx) * 4;
-                    let a = big[i + 3] as u32;
-                    for c in 0..3 {
-                        acc[c] += big[i + c] as u32 * a;
-                    }
-                    acc[3] += a;
-                }
+    let px = 64.0 / size as f32; // it's designed on 64×64: a pixel is this big there
+    // straight edges of small icons go between two pixels, or they'd be blurry
+    let small = size <= 48;
+    let snap = |v: f32| if small { (v / px - 0.01).round() * px } else { v };
+    let edge = if small { (2.0 / px).floor() * px } else { 2.0 };
+    let (left, top) = (snap(11.0), snap(17.0));
+    let line = (1.75f32).max(0.62 * px); // half as wide as the line of the flap
+
+    // the colors in the tile's corners, and a warm light at the top left
+    let corners = [0xff_8a_1f, 0xff_3f_3a, 0xff_24_70, 0xb8_12_b0].map(lab);
+    let (light, white, blush) = (rgb(0xff_d2_3a), rgb(0xff_ff_ff), rgb(0xff_e9_f0));
+    let parts = if small { 4 } else { 2 }; // (each pixel is this many samples wide and high)
+    let step = px / parts as f32;
+    let cover = |d: f32| (0.5 - d / step).clamp(0.0, 1.0);
+    let mut out = Vec::with_capacity(size * size * 4);
+    for i in 0..size * size {
+        let (x, y) = ((i % size) as f32 * px, (i / size) as f32 * px);
+        let (cx, cy) = (x + px / 2.0, y + px / 2.0);
+        let (u, v) = ((cx - 2.0) / 60.0, (cy - 2.0) / 60.0);
+        let glow = (1.0 - ((cx - 13.5).powi(2) + (cy - 5.0).powi(2)).sqrt() / 41.5).max(0.0);
+        let tile = mix(unlab(mix(mix(corners[0], corners[1], u), mix(corners[2], corners[3], u), v)), light, 0.55 * glow * glow);
+        let paper = mix(white, blush, (cy - top) / 30.0);
+        let mut sum = [0.0f32; 4];
+        for n in 0..parts * parts {
+            let (x, y) = (x + ((n % parts) as f32 + 0.5) * step, y + ((n / parts) as f32 + 0.5) * step);
+            let mut p = [0.0f32; 4];
+            let on = cover(rrect(x, y, edge, edge, 15.5));
+            over(&mut p, tile, on);
+            // the envelope and the shadow around it; the line of the flap is a gap in it
+            let envelope = cover(rrect(x, y, left, top, 6.2));
+            over(&mut p, rgb(0x5c_00_48), 0.35 * soft(rrect(x, y - 3.5, left + 1.0, top + 0.5, 6.2), 7.0) * on * (1.0 - envelope));
+            let flap = (y - 36.0 + 0.86 * (((x - 32.0).powi(2) + 13.0).sqrt() - 3.6)) / 1.32;
+            over(&mut p, paper, envelope * (1.0 - cover(flap.abs() - line)));
+            for c in 0..3 {
+                sum[c] += p[c] * p[3];
             }
-            let o = (y * size + x) * 4;
-            if acc[3] > 0 {
-                for c in 0..3 {
-                    out[o + c] = (acc[c] / acc[3]) as u8;
-                }
-                out[o + 3] = (acc[3] / (k * k) as u32) as u8;
-            }
+            sum[3] += p[3];
         }
+        let byte = |v: f32| (v * 255.0).round() as u8;
+        let a = sum[3].max(f32::MIN_POSITIVE);
+        out.extend([byte(sum[0] / a), byte(sum[1] / a), byte(sum[2] / a), byte(sum[3] / (parts * parts) as f32)]);
     }
     out
 }
+
 // ------------------------------------------------------------------ tiny PNG encoder
 
 fn crc32(data: &[u8]) -> u32 {

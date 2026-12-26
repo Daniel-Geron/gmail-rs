@@ -1150,9 +1150,13 @@ pub(crate) fn relabelled(n: usize, how: &str, label: &str) -> String {
 
 /// The app's icon (src/icon.rs), the same picture as the exe, taskbar and notifications.
 pub fn logo(ui: &egui::Ui, r: egui::Rect) {
-    let key = Id::new("app_logo_texture");
+    use egui::emath::GuiRounding;
+    // in just the size it has on the screen: a bigger one made smaller would be blurry
+    let ppp = ui.ctx().pixels_per_point();
+    let r = r.round_to_pixels(ppp);
+    let n = (r.width() * ppp).round().max(1.0) as usize;
+    let key = Id::new(("app_logo_texture", n));
     let tex = ui.ctx().data(|d| d.get_temp::<egui::TextureHandle>(key)).unwrap_or_else(|| {
-        let n = 128;
         let img = egui::ColorImage::from_rgba_unmultiplied([n, n], &crate::icon::smooth(n));
         let t = ui.ctx().load_texture("app_logo", img, egui::TextureOptions::LINEAR);
         ui.ctx().data_mut(|d| d.insert_temp(key, t.clone()));

@@ -13,8 +13,9 @@
 use egui::epaint::text::{ByteIndex, LayoutSection};
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{Align, Color32, FontId, Galley, Painter, TextFormat};
+use std::ops::Range;
 use std::sync::Arc;
-use unicode_bidi::BidiInfo;
+use unicode_bidi::{Level, ParagraphBidiInfo};
 use unicode_segmentation::UnicodeSegmentation;
 
 pub fn is_rtl_char(c: char) -> bool {
@@ -60,23 +61,8 @@ pub fn push(job: &mut LayoutJob, s: &str, fmt: &TextFormat) {
 
 /// Appends a single line (no '\n') in visual order.
 fn append_line(job: &mut LayoutJob, line: &str, fmt: &TextFormat, rtl: bool) {
-    if line.is_empty() {
-        return;
-    }
-    if !has_rtl(line) {
-        push(job, line, fmt);
-        return;
-    }
-    let base = if rtl { unicode_bidi::Level::rtl() } else { unicode_bidi::Level::ltr() };
-    let info = BidiInfo::new(line, Some(base));
-    let Some(para) = info.paragraphs.first() else {
-        push(job, line, fmt);
-        return;
-    };
-    let (levels, runs) = info.visual_runs(para, para.range.clone());
-    for run in runs {
-        let rtl = levels[run.start].is_rtl();
-        push_run(job, &line[run], fmt, rtl);
+    for (run, back) in line_runs(line, rtl) {
+        push_run(job, &line[run], fmt, back);
     }
 }
 
@@ -154,43 +140,73 @@ pub fn sentence(text: &str, font: FontId, color: Color32) -> LayoutJob {
     job
 }
 
-/// Greedy word wrap on the *logical* text. Adds an ellipsis if cut.
-fn wrap(p: &Painter, text: &str, font: &FontId, width: f32, max_rows: usize) -> Vec<String> {
+/// How many bytes at the start of `s` fit in `width`: at least one sign, and none cut in two.
+fn fitting(s: &str, width: f32, measure: &dyn Fn(&str) -> f32) -> usize {
+    let ends: Vec<usize> = s.grapheme_indices(true).map(|(i, g)| i + g.len()).collect();
+    let n = ends.partition_point(|&e| measure(&s[..e]) <= width);
+    ends.get(n.saturating_sub(1)).copied().unwrap_or(s.len())
+}
+
+/// Greedy word wrap on the *logical* text: its paragraphs, and which parts of each are a row. Adds
+/// an ellipsis if cut.
+fn wrap(p: &Painter, text: &str, font: &FontId, width: f32, max_rows: usize) -> Vec<(String, Vec<Range<usize>>)> {
     let measure = |s: &str| p.layout_no_wrap(s.to_string(), font.clone(), Color32::WHITE).size().x;
-    let mut lines: Vec<String> = vec![];
-    let mut truncated = false;
-    'outer: for para in text.split('\n') {
-        let mut line = String::new();
+    let mut out: Vec<(String, Vec<Range<usize>>)> = vec![];
+    let mut left = max_rows.max(1);
+    let mut more = false;
+    let mut paras = text.split('\n');
+    while let Some(para) = paras.next().filter(|_| !more) {
+        let mut rows = vec![];
+        let (mut start, mut end, mut at) = (0, 0, 0);
         for word in para.split(' ') {
-            let cand = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
-            if line.is_empty() || measure(&cand) <= width {
-                line = cand;
+            let to = at + word.len();
+            if start < end && measure(&para[start..to]) <= width {
+                end = to;
             } else {
-                lines.push(std::mem::take(&mut line));
-                if lines.len() >= max_rows {
-                    truncated = true;
-                    break 'outer;
+                if start < end {
+                    rows.push(start..end);
+                    left -= 1;
                 }
-                line = word.to_string();
+                if left == 0 {
+                    more = true;
+                    break;
+                }
+                (start, end) = (at, to);
             }
+            // a word that's longer than a row goes on in the next one
+            while left > 1 && measure(&para[start..end]) > width {
+                let to = start + fitting(&para[start..end], width, &measure);
+                if to == end {
+                    break;
+                }
+                rows.push(start..to);
+                left -= 1;
+                start = to;
+            }
+            at = to + 1;
         }
-        lines.push(line);
-        if lines.len() >= max_rows {
-            truncated = text.split('\n').count() > lines.len() || truncated;
+        if left > 0 {
+            rows.push(start..end);
+            left -= 1;
+        }
+        out.push((para.to_string(), rows));
+        more |= left == 0 && paras.clone().any(|p| !p.trim().is_empty());
+        if left == 0 {
             break;
         }
     }
-    lines.truncate(max_rows.max(1));
-    if let Some(last) = lines.last_mut() {
-        if truncated || measure(last) > width {
-            let mut chars: Vec<char> = last.chars().collect();
-            while !chars.is_empty() && measure(&format!("{}…", chars.iter().collect::<String>())) > width {
-                chars.pop();
-            }
-            *last = format!("{}…", chars.iter().collect::<String>().trim_end());
+    if let Some((para, rows)) = out.last_mut() {
+        if let Some(last) = rows.last_mut().filter(|r| more || measure(&para[(*r).clone()]) > width) {
+            let row = &para[last.clone()];
+            let ends: Vec<usize> = row.grapheme_indices(true).map(|(i, g)| i + g.len()).collect();
+            let n = ends.partition_point(|&e| measure(&format!("{}…", &row[..e])) <= width);
+            let shown = row[..n.checked_sub(1).map_or(0, |i| ends[i])].trim_end().len();
+            para.truncate(last.start + shown);
+            para.push('…');
+            last.end = para.len();
         }
     }
-    lines
+    out
 }
 
 /// Builds a layout job for `text`, wrapped to `width` and at most `max_rows` rows.
@@ -208,14 +224,18 @@ pub fn job(p: &Painter, text: &str, fmt: TextFormat, width: f32, max_rows: usize
         };
         return job;
     }
-    let lines = wrap(p, text, &fmt.font_id, width.max(1.0), max_rows);
     // one base direction for the whole text, so wrapped rows keep the paragraph's direction
     let rtl = starts_rtl(text);
-    for (i, l) in lines.iter().enumerate() {
-        if i > 0 {
-            push(&mut job, "\n", &fmt);
+    for (para, rows) in wrap(p, text, &fmt.font_id, width.max(1.0), max_rows) {
+        let order = Order::new(&para, rtl);
+        for row in rows {
+            if !job.sections.is_empty() {
+                push(&mut job, "\n", &fmt);
+            }
+            for (r, back) in order.runs(row) {
+                push_run(&mut job, &para[r], &fmt, back);
+            }
         }
-        append_line(&mut job, l, &fmt, rtl);
     }
     if rtl {
         job.halign = Align::RIGHT;
@@ -313,7 +333,7 @@ fn reorder(job: &LayoutJob, rtl: Option<bool>) -> LayoutJob {
         for (r, is_rtl) in line_runs(line, rtl) {
             let abs = (line_start + r.start)..(line_start + r.end);
             // the run cut at section borders: (byte range, format)
-            let mut pieces: Vec<(std::ops::Range<usize>, TextFormat)> = vec![];
+            let mut pieces: Vec<(Range<usize>, TextFormat)> = vec![];
             for s in &job.sections {
                 let (a, b) = (s.byte_range.start.0.max(abs.start), s.byte_range.end.0.min(abs.end));
                 if a < b {
@@ -425,18 +445,30 @@ impl Tip for egui::Response {
     }
 }
 
-/// Visual runs of one line, left to right: (byte range in `line`, is right-to-left).
-pub fn line_runs(line: &str, rtl: bool) -> Vec<(std::ops::Range<usize>, bool)> {
-    if !has_rtl(line) && !rtl {
-        return vec![(0..line.len(), false)];
+/// The directions of a paragraph's letters. (They take all of it: where English words go on in the
+/// next row of a Hebrew paragraph, a comma between them is still one of theirs.)
+pub struct Order<'a>(Option<ParagraphBidiInfo<'a>>);
+
+impl<'a> Order<'a> {
+    /// `text`: without a '\n'. `rtl`: the direction of the paragraph itself.
+    pub fn new(text: &'a str, rtl: bool) -> Order<'a> {
+        Order((rtl || has_rtl(text)).then(|| ParagraphBidiInfo::new(text, Some(if rtl { Level::rtl() } else { Level::ltr() }))))
     }
-    let base = if rtl { unicode_bidi::Level::rtl() } else { unicode_bidi::Level::ltr() };
-    let info = BidiInfo::new(line, Some(base));
-    let Some(para) = info.paragraphs.first() else {
-        return vec![(0..line.len(), false)];
-    };
-    let (levels, runs) = info.visual_runs(para, para.range.clone());
-    runs.into_iter().map(|r| { let l = levels[r.start].is_rtl(); (r, l) }).collect()
+
+    /// The pieces of one row, from left to right: (which bytes of the text, is right-to-left).
+    pub fn runs(&self, row: Range<usize>) -> Vec<(Range<usize>, bool)> {
+        if row.is_empty() {
+            return vec![];
+        }
+        let Some(info) = &self.0 else { return vec![(row, false)] };
+        let (levels, runs) = info.visual_runs(row);
+        runs.into_iter().map(|r| { let back = levels[r.start].is_rtl(); (r, back) }).collect()
+    }
+}
+
+/// Visual runs of one line, left to right: (byte range in `line`, is right-to-left).
+pub fn line_runs(line: &str, rtl: bool) -> Vec<(Range<usize>, bool)> {
+    Order::new(line, rtl).runs(0..line.len())
 }
 
 #[cfg(test)]
@@ -459,6 +491,30 @@ mod tests {
         let r = runs("Lunch at בית קפה today", false);
         assert_eq!(r, vec!["Lunch at ", "בית קפה", " today"]);
         assert_eq!(runs("plain", false), vec!["plain"]);
+        // a Hebrew paragraph without Hebrew letters: the full stop is at its left
+        assert_eq!(runs("ok (12).", true), vec![".", "ok (12)"]);
+        // a row of it that ends in the middle of English words
+        let text = "אמר hello, world, bye";
+        let to = text.find(" world").unwrap();
+        let r: Vec<&str> = Order::new(text, true).runs(0..to).into_iter().map(|(r, _)| &text[r]).collect();
+        assert_eq!(r, vec!["hello,", "אמר "]);
+    }
+
+    /// A word that's longer than a row goes on in the next one, as in English.
+    #[test]
+    fn long_words_break() {
+        let ctx = egui::Context::default();
+        crate::theme::setup_fonts(&ctx);
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let link = format!("ראו https://example.com/{}", "a1/".repeat(60));
+            let g = galley(ui.painter(), &link, crate::theme::font(14.0), Color32::WHITE, 200.0, 50);
+            assert!(g.rows.len() > 4 && g.rect.width() <= 201.0, "{} rows, {}", g.rows.len(), g.rect.width());
+            assert_eq!(g.rows.iter().flat_map(|r| &r.glyphs).filter(|g| g.chr == '1').count(), 60, "all of it is there");
+            // one row: it's cut short
+            let g = galley(ui.painter(), &link, crate::theme::font(14.0), Color32::WHITE, 200.0, 1);
+            assert!(g.rows.len() == 1 && g.rect.width() <= 201.0 && g.job.text.contains('…'));
+        });
+        out.textures_delta.clear();
     }
 
     fn fixed(job: LayoutJob) -> Vec<String> {
