@@ -202,16 +202,23 @@ fn what_is_set_for_mail() {
     d.w.run(1.2);
     assert!(d.app().popup.is_none() && d.app().page == Page::Settings);
 
-    // the colors, and bigger
+    // the colors, which have a page of their own ...
     d.set("Light");
-    assert!(!d.app().pal.dark);
+    assert!(!d.app().pal.dark && d.w.sees("Gmail"));
+    d.set("Choose a theme");
+    assert!(d.w.sees("Gradients") && d.w.sees("Afterglow"), "{:?}", d.w.texts());
     let was = d.app().pal.accent;
     d.set("Forest");
-    assert!(d.app().pal.accent != was && d.app().s.colors != "default", "{}", d.app().s.colors);
+    assert!(d.app().pal.accent != was && d.app().s.colors == "forest", "{}", d.app().s.colors);
     d.w.shot("settings-forest");
+    d.set("Lagoon");
+    assert!(d.app().pal.sweeps() && d.app().s.colors == "lagoon");
     d.set("Dark");
-    assert!(d.app().pal.dark);
-    d.choose("Forest", 230.0, "Dark");
+    assert!(d.app().pal.dark && d.app().pal.sweeps());
+    d.w.shot("settings-lagoon");
+    // ... and bigger
+    d.settings("General");
+    assert!(d.w.sees("Lagoon"));
     let r = d.on_page("100%");
     d.w.click(r.center());
     d.w.run(0.6);
@@ -262,6 +269,15 @@ fn the_kind_of_inbox() {
     d.look(Folder::Inbox);
     assert_eq!(d.rows().len(), 8);
     assert!(!d.w.seen().iter().any(|t| t.0 == "Promotions" && t.1.left() > 256.0));
+    // where the app starts and a click on its name goes: the last inbox, or always All Mail
+    for (what, to) in [("All Mail", Folder::All), ("The inbox you were in last (All inboxes, All Mail or Inbox)", Folder::Inbox)] {
+        d.look(Folder::Inbox);
+        d.settings("Inbox");
+        d.set(what);
+        d.w.shot("settings-start");
+        d.name();
+        assert_eq!((&d.app().folder, d.app().page == Page::Mail), (&to, true), "{what}");
+    }
 }
 
 #[test]
@@ -347,8 +363,8 @@ fn a_vacation_responder_that_did_not_load() {
     d.w.shot("vacation-lost");
     d.set("Try again");
     d.calm();
-    let r = d.on_page("My old text");
-    assert!(d.w.sees("Save changes"), "{r}");
+    d.on_page("My old text");
+    d.on_page("Save changes");
     // turned on with nothing to say
     d.set("Vacation responder on");
     for t in ["My old text", "Away"] {
@@ -446,8 +462,8 @@ fn settings_in_a_small_window() {
     for (w, h) in [(760.0f32, 560.0f32), (700.0, 520.0), (1000.0, 600.0)] {
         d.w.resize(w, h);
         d.w.run(0.4);
-        for (tab, first) in [("General", "Theme:"), ("Labels", "Create new label"), ("Inbox", "Inbox type:"), ("Accounts", "Signed-in accounts"), ("Filters and Blocked Addresses", "The following filters"), ("Notifications", "Desktop notifications:")] {
-            let p = d.w.seen().into_iter().find(|t| t.0 == tab && t.1.left() > 256.0 && t.1.top() < 210.0).unwrap_or_else(|| panic!("no {tab}: {:?}", d.w.texts())).1.center();
+        for (tab, first) in [("General", "Theme:"), ("Labels", "Create new label"), ("Inbox", "Inbox type:"), ("Accounts", "Signed-in accounts"), ("Filters and Blocked Addresses", "The following filters"), ("Notifications", "Desktop notifications:"), ("Themes", "Theme:")] {
+            let p = d.w.seen().into_iter().find(|t| t.0 == tab && t.1.left() > 256.0 && t.1.top() < 230.0).unwrap_or_else(|| panic!("no {tab}: {:?}", d.w.texts())).1.center();
             d.w.click(p);
             d.w.run(0.6);
             assert!(d.w.sees(first), "{w}: {tab} doesn't start at its top: {:?}", d.w.texts());

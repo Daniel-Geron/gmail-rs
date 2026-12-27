@@ -405,7 +405,7 @@ impl Win {
         let prims = self.ctx.tessellate(self.shapes.clone(), self.ppp);
         let (w, h) = ((self.size.x * self.ppp) as usize, (self.size.y * self.ppp) as usize);
         let mut buf = vec![0u32; w * h];
-        crate::raster::paint_frame(&mut buf, w, h, 0, &mut self.tex.borrow_mut(), &prims, self.ppp);
+        crate::raster::paint_frame(&mut buf, w, h, crate::ground::Ground::of(&self.ctx), &mut self.tex.borrow_mut(), &prims, self.ppp);
         (w, h, buf)
     }
 

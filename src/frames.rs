@@ -121,7 +121,8 @@ pub(crate) fn shades(c: Color32) -> (Color32, Color32) {
     (dark, light)
 }
 
-fn contrast(a: Color32, b: Color32) -> f32 {
+/// How well one color can be told from the other: from 1 to 21, text needs 4.5.
+pub(crate) fn contrast(a: Color32, b: Color32) -> f32 {
     let light = |c: Color32| {
         let [r, g, b, _] = c.to_srgba_unmultiplied().map(|v| v as f32 / 255.0).map(|v| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) });
         0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05

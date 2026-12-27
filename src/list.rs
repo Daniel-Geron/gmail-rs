@@ -798,11 +798,8 @@ impl App {
         // (in the frame of a click egui calls only what's clicked hovered: the row's own buttons would be
         // gone before they get theirs)
         let hovered = resp.hovered() || resp.context_menu_opened() || resp.contains_pointer() && ui.input(|i| i.pointer.any_click());
-        let mut fill = if selected || open { pal.row_selected } else if unread { pal.row_unread } else { pal.row_read };
-        if open && !selected {
-            fill = if pal.dark { crate::theme::mix(pal.panel, pal.nav_on, 0.55) } else { pal.nav_on };
-        }
-        ui.painter().rect_filled(r, 0.0, fill);
+        let (fill, on_sheet) = pal.row(unread, selected, open);
+        ui.painter().rect_filled(r, 0.0, on_sheet);
         if hovered {
             // Gmail lifts the row with a shadow
             ui.painter().rect_filled(Rect::from_min_max(r.left_bottom() - vec2(0.0, 1.0), r.right_bottom()), 0.0, Color32::from_black_alpha(if pal.dark { 120 } else { 40 }));

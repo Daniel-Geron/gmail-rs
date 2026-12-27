@@ -48,6 +48,10 @@ pub enum Act {
     CloseThread,
     Go(Folder),
     Switch(usize),
+    /// ... only to show something that's there, not for good (see [`App::visit`])
+    Visit(usize),
+    /// a click on the app's name: back to where the app starts
+    Home,
     /// label changes: ids, add, remove, toast text, take the rows out of the current list
     Modify { ids: Vec<String>, add: Vec<String>, remove: Vec<String>, toast: Option<String>, drop: bool, undo: bool },
     Trash(Vec<String>),
@@ -334,10 +338,12 @@ pub struct App {
     pub start: u8,
     /// how far the list (or the settings page) should scroll
     pub list_scroll: f32,
-    /// the combined inbox: the page shown, which account each row is from, and the account to
-    /// go back to when a conversation opened from it is closed
+    /// the combined inbox: the page shown, and which account each row is from
     pub merged: List,
     pub merged_from: Vec<usize>,
+    /// The account one is in: the combined inbox has its folders and labels at the left, and the
+    /// app starts with it. Another one is on screen (`cur`) while a conversation from there is
+    /// open, and in what's opened from it.
     pub home_cur: usize,
     /// answer this conversation's last message once it's loaded
     pub reply_when_open: Option<(String, Kind)>,
@@ -495,6 +501,7 @@ impl App {
         }
         if demo {
             s.demo = true;
+            s.last_inbox = mail::HOME;
             s.accounts = crate::demo::accounts();
             s.active = s.accounts[0].email.clone();
             if let Ok(t) = std::env::var("GM_DEMO_THEME") {
@@ -519,7 +526,7 @@ impl App {
                 } else {
                     a.error = Some(auth::REAUTH.into());
                 }
-                mail::load_cache(&mut a);
+                mail::load_cache(&mut a, s.rows());
             }
             accts.push(a);
         }
@@ -684,6 +691,7 @@ impl App {
             no_calendar: HashSet::new(),
             s,
         };
+        app.folder = app.start_folder();
         app.share_apis();
         app.restore(None);
         app
@@ -774,17 +782,24 @@ impl App {
         })
     }
 
+    /// In the combined inbox, once nothing of another account is on screen any more, it's the one
+    /// one's in again.
+    fn back_home(&mut self) {
+        let other = self.page == Page::Settings || self.open.is_some() || self.preview.is_some() || self.clip_wanted.is_some();
+        if self.folder.is_unified() && !other && self.cur != self.home_cur && self.home_cur < self.accts.len() {
+            self.cur = self.home_cur;
+            self.ctx.request_repaint();
+        }
+    }
+
     /// Puts the accounts' lists together into the page of the combined inbox on screen, newest
     /// first, and asks for more where an account's loaded mail doesn't reach back far enough.
     fn merge(&mut self) {
         if !self.folder.is_unified() {
             return;
         }
-        // nothing open: back to the account the combined inbox was opened from
-        if self.open.is_none() && self.preview.is_none() && self.clip_wanted.is_none() && self.home_cur < self.accts.len() {
-            self.cur = self.home_cur;
-        }
-        let size = self.s.page_size.clamp(10, 100) as usize;
+        self.back_home();
+        let size = self.s.rows();
         let mut rows: Vec<(i64, usize, &ThreadSummary)> = vec![];
         // mail older than this may still have newer mail missing between it from some account
         let mut reach = i64::MIN;
@@ -801,7 +816,8 @@ impl App {
             if l.next.is_some() && l.error.is_none() {
                 let oldest = l.threads.iter().map(|t| t.date()).min().unwrap_or(i64::MAX);
                 reach = reach.max(oldest);
-                open_ends.push((oldest, i, l.page, l.loading));
+                // (nothing follows those from last time: they're about to be loaded anew)
+                open_ends.push((oldest, i, l.page, l.loading || l.past));
             }
         }
         rows.retain(|r| r.0 >= reach);
@@ -992,7 +1008,7 @@ impl App {
                         a.error = None;
                         self.note_drafts(i);
                         self.note_totals(i);
-                        mail::save_cache(&self.accts[i]);
+                        mail::save_cache(&self.accts[i], self.s.rows());
                     }
                     Err(e) => {
                         self.fell_behind(i, &e);
@@ -1331,36 +1347,64 @@ impl App {
         }
     }
 
+    /// The window is new: what it starts with is loaded, over what's known from last time. (For a
+    /// notification another account may have come on screen, and its mail is on its way already.)
+    fn begin(&mut self) {
+        let coming = self.list().is_some_and(|l| l.loading);
+        if !coming {
+            self.name_folder();
+            self.load_list(0, true);
+        }
+        for i in 0..self.accts.len() {
+            if coming && i == self.cur {
+                continue;
+            }
+            self.load_labels(i);
+            if i == self.cur || self.folder.is_unified() {
+                self.poll(i);
+            }
+        }
+        self.merge();
+    }
+
     /// Another list (or another page, or the same one anew) comes on screen.
     fn new_view(&mut self) {
         self.view.fetch_add(1, Ordering::SeqCst);
         self.kept.clear();
     }
 
+    /// Goes to another account.
     pub fn switch(&mut self, idx: usize) {
+        self.visit(idx, mail::HOME, None);
+        self.live_in(idx);
+    }
+
+    /// This account is the one one's in from now on (see `home_cur`).
+    pub(crate) fn live_in(&mut self, idx: usize) {
+        let Some(a) = self.accts.get(idx) else { return };
+        self.home_cur = idx;
+        if self.s.active != a.info.email {
+            self.s.active = a.info.email.clone();
+            self.s.save();
+        }
+    }
+
+    /// Shows a folder of another account, but doesn't stay there: the combined inbox and the next
+    /// start are those of the account one was in before.
+    pub(crate) fn visit(&mut self, idx: usize, f: Folder, page: Option<usize>) {
         if idx >= self.accts.len() {
             return;
         }
         self.cur = idx;
-        self.home_cur = idx;
-        self.s.active = self.accts[idx].info.email.clone();
-        self.s.save();
-        self.new_view();
-        self.folder = crate::mail::HOME;
-        self.open = None;
-        self.selected.clear();
-        (self.all_matching, self.selecting) = (false, false);
-        self.cursor = None;
-        self.anchor = None;
-        self.search.clear();
-        self.page = Page::Mail;
         self.account_menu = false;
-        self.list_scroll_top = true;
-        self.load_list(0, self.accts[idx].lists.get(&crate::mail::HOME).is_some_and(|l| l.loaded));
+        self.go(f, page);
         self.load_labels(idx);
-        if !self.demo {
-            self.poll(idx);
-        }
+        self.poll(idx);
+    }
+
+    /// Shows a folder of this account, whichever is on screen. (The combined inbox is nobody's.)
+    pub(crate) fn show(&mut self, idx: usize, f: Folder, page: Option<usize>) {
+        if idx == self.cur || f.is_unified() { self.go(f, page) } else { self.visit(idx, f, page) }
     }
 
     /// It says so where one signs in (without any account), or at the bottom left.
@@ -1433,15 +1477,17 @@ impl App {
         self.s.notify.remove(&email);
         self.s.save();
         crate::notify::poke_agent();
+        let left = |i: usize| i - (idx < i) as usize;
         if self.accts.is_empty() {
-            self.cur = 0;
+            (self.cur, self.home_cur) = (0, 0);
             self.account_menu = false;
         } else if idx == self.cur {
-            self.switch(idx.min(self.accts.len() - 1));
+            // on to the one one's in, or from that one to the next
+            self.switch(left(self.home_cur).min(self.accts.len() - 1));
         } else {
             // (another one: this one stays on screen)
-            self.cur -= (idx < self.cur) as usize;
-            self.home_cur = self.cur;
+            self.cur = left(self.cur);
+            self.live_in(if idx == self.home_cur { self.cur } else { left(self.home_cur) });
             if self.folder.is_unified() && self.accts.len() == 1 {
                 self.go(mail::HOME, None);
             } else {
@@ -1919,7 +1965,37 @@ impl App {
         self.merge();
     }
 
-    /// Shows a folder (or a search): its first page, or this one.
+    /// Someone went to this folder: if it's an inbox, the app starts with it, and a click on its
+    /// name comes back to it. (What the app does by itself, say for a notification, doesn't count.)
+    pub(crate) fn note_inbox(&mut self, f: &Folder) {
+        let inbox = match f {
+            Folder::Tab(_) => Folder::Inbox,
+            Folder::Inbox | Folder::All => f.clone(),
+            Folder::Unified(q) if q.is_empty() => f.clone(),
+            _ => return,
+        };
+        if self.s.last_inbox != inbox {
+            self.s.last_inbox = inbox;
+            self.s.save();
+        }
+        if !f.is_unified() {
+            self.live_in(self.cur);
+        }
+    }
+
+    /// Where the app starts, and where a click on its name goes.
+    pub(crate) fn start_folder(&self) -> Folder {
+        match &self.s.last_inbox {
+            _ if !self.s.start_in_last => mail::HOME,
+            // (one account has no combined inbox)
+            f if f.is_unified() && self.accts.len() < 2 => mail::HOME,
+            f => f.clone(),
+        }
+    }
+
+    /// Shows a folder (or a search) of the account on screen: its first page, or this one. (With a
+    /// conversation open in the combined inbox that's the conversation's account: the folders and
+    /// labels at the left are its own then.)
     pub(crate) fn go(&mut self, f: Folder, page: Option<usize>) {
         self.new_view();
         self.page = Page::Mail;
@@ -1929,11 +2005,8 @@ impl App {
         self.cursor = None;
         self.anchor = None;
         let same = self.folder == f;
-        if self.folder.is_unified() && self.home_cur < self.accts.len() {
-            self.cur = self.home_cur;
-        }
         if f.is_unified() {
-            self.home_cur = self.cur;
+            self.cur = self.home_cur;
             if !same {
                 self.merged = List { loading: true, ..Default::default() };
             }
@@ -1973,8 +2046,18 @@ impl App {
             Act::CloseThread => {
                 self.open = None;
             }
-            Act::Go(f) => self.go(f, None),
-            Act::Switch(i) => self.switch(i),
+            Act::Go(f) => {
+                self.go(f.clone(), None);
+                self.note_inbox(&f);
+            }
+            Act::Home => {
+                self.show(self.home_cur, self.start_folder(), None);
+            }
+            Act::Switch(i) => {
+                self.switch(i);
+                self.note_inbox(&mail::HOME);
+            }
+            Act::Visit(i) => self.visit(i, mail::HOME, None),
             Act::Modify { ids, add, remove, toast, drop, undo } => {
                 self.modify(ids, add, remove, toast, drop, undo);
             }
@@ -2113,7 +2196,7 @@ impl App {
                     self.search = q.clone();
                     self.act(Act::Go(Folder::Unified(q)));
                 } else if q.is_empty() {
-                    self.act(Act::Go(crate::mail::HOME));
+                    self.go(mail::HOME, None);
                 } else {
                     self.search = q.clone();
                     self.act(Act::Go(Folder::Search(q)));
@@ -2289,7 +2372,7 @@ impl App {
             }
             Act::DeleteLabel(id) => {
                 if self.folder == Folder::Label(id.clone()) {
-                    self.act(Act::Go(crate::mail::HOME));
+                    self.go(mail::HOME, None);
                 }
                 let Some(a) = self.accts.get_mut(self.cur) else { return };
                 let name = a.labels.iter().find(|l| l.id == id).map(|l| l.name.clone()).unwrap_or_default();
@@ -2322,16 +2405,19 @@ impl App {
     /// was being looked at makes room; messages being written stay.
     pub(crate) fn asked_for(&mut self, acct: &str, thread: &str) {
         let Some(i) = self.idx_of(acct) else { return };
-        if i != self.cur && !(self.folder.is_unified() && thread.is_empty()) {
-            self.switch(i);
-        }
         if thread.is_empty() {
+            if i != self.cur && !self.folder.is_unified() {
+                self.visit(i, mail::HOME, None);
+            }
             return;
         }
         (self.preview, self.popup, self.find.open) = (None, None, false);
-        // (over the trash, say, only what's in the trash would be shown of it)
-        if self.folder != mail::HOME && self.folder != Folder::Inbox && !(self.folder.is_unified() && self.folder.searched().is_none()) {
-            self.go(mail::HOME, None);
+        match &self.folder {
+            // the combined inbox stays behind it, if it's from the account one's in
+            Folder::Unified(q) if q.is_empty() && (i == self.cur || i == self.home_cur) => self.cur = i,
+            Folder::All | Folder::Inbox if i == self.cur => {}
+            // (over the trash, say, only what's in the trash would be shown of it)
+            _ => self.visit(i, mail::HOME, None),
         }
         self.acts.push(Act::Open(thread.to_string()));
     }
@@ -2803,22 +2889,7 @@ impl crate::backend::App for App {
             if !self.demo {
                 crate::sys::remember_window();
             }
-            if !self.accts.is_empty() {
-                let cur = self.cur;
-                self.switch(cur);
-                for i in 0..self.accts.len() {
-                    if i != cur {
-                        self.load_labels(i);
-                    }
-                }
-                if let Ok(f) = std::env::var("GM_TEST_FOLDER") {
-                    if f != "inbox" && f != "settings" {
-                        let folder = self.folder.clone();
-                        self.folder = Folder::Inbox;
-                        self.acts.push(Act::Go(folder));
-                    }
-                }
-            }
+            self.begin();
         }
         // a notification click (another process) leaves a request and wakes this window
         if t - self.last_open_check > 0.5 || config::data_dir().join("open.json").exists() {
@@ -2870,11 +2941,13 @@ impl crate::backend::App for App {
         self.toasts_ui(&ctx);
         self.popup_ui(&ctx);
         self.apply();
+        self.back_home();
         // (what was done just now can have moved its row, too)
         self.hold_cursor();
         self.note_cursor();
         self.update_title();
         self.typing = ctx.text_edit_focused();
+        self.pal.ground.lay(&ctx);
     }
 
     /// The window is gone by now (see backend.rs). Nothing the user wrote or did may be lost:
@@ -2887,7 +2960,7 @@ impl crate::backend::App for App {
         self.s.save();
         self.finish();
         for a in &self.accts {
-            mail::save_cache(a);
+            mail::save_cache(a, self.s.rows());
         }
     }
 }

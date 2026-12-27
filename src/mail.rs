@@ -104,6 +104,8 @@ pub struct List {
     pub quiet: bool,
     /// once more after this time: something happened while it was being loaded
     pub again: bool,
+    /// (the combined inbox) the rows are from the last time the app ran
+    pub past: bool,
 }
 
 /// Messages (each with its conversation), and what they had and lacked (`Account::exceptions`).
@@ -521,9 +523,13 @@ struct Cached {
     written: HashMap<String, (u32, i64)>,
     #[serde(default)]
     tabs_seen: HashMap<String, u32>,
-    /// `inbox` holds All Mail (the start folder) rather than the inbox (caches from before).
+    /// `inbox` holds All Mail (with what the combined inbox had besides) rather than the inbox
+    /// (caches from before).
     #[serde(default)]
     all_mail: bool,
+    /// the combined inbox had more of this account than the rows that are here
+    #[serde(default)]
+    further: bool,
     /// the files' names in those rows
     #[serde(default)]
     clips: HashMap<String, Vec<crate::clips::Clip>>,
@@ -533,11 +539,12 @@ fn cache_path(email: &str) -> std::path::PathBuf {
     crate::config::cache_dir().join(format!("{:016x}.json", crate::images::hash(&email.to_lowercase())))
 }
 
-/// Where the app starts and where the logo, Esc from search and switching account go.
+/// Where one gets to in an account, by switching to it say, or by Esc from a search.
 pub const HOME: Folder = Folder::All;
 
-/// The labels and first All Mail page from last time, so the window has something to show at once.
-pub fn load_cache(acct: &mut Account) {
+/// The labels and the first page (`size` rows) of All Mail and the combined inbox from last time,
+/// so the window has something to show at once.
+pub fn load_cache(acct: &mut Account, size: usize) {
     let Some(c) = std::fs::read_to_string(cache_path(&acct.info.email)).ok().and_then(|s| serde_json::from_str::<Cached>(&s).ok()) else { return };
     acct.labels = c.labels;
     acct.unread = acct.label_unread(INBOX);
@@ -556,12 +563,24 @@ pub fn load_cache(acct: &mut Account) {
         api.reached(c.history);
     }
     acct.all_mail = c.est;
-    acct.lists.insert(HOME, List { threads: c.inbox, est: c.est, tokens: vec![None], loaded: true, ..Default::default() });
+    let mut rows = c.inbox;
+    rows.sort_by_key(|t| std::cmp::Reverse(t.date()));
+    let of = |f: &Folder| rows.iter().filter(|t| crate::sync::belongs(f, false, t)).take(size).cloned().collect();
+    let both = Folder::Unified(String::new());
+    let inbox = List { threads: of(&both), next: c.further.then(String::new), tokens: vec![None], loaded: true, past: true, ..Default::default() };
+    acct.lists.insert(both, inbox);
+    acct.lists.insert(HOME, List { threads: of(&HOME), est: c.est, tokens: vec![None], loaded: true, ..Default::default() });
 }
 
-pub fn save_cache(acct: &Account) {
+pub fn save_cache(acct: &Account, size: usize) {
     let Some(api) = &acct.api else { return };
     let mut inbox = acct.lists.get(&HOME).filter(|l| l.page == 0).map(|l| l.threads.clone()).unwrap_or_default();
+    let both = acct.lists.get(&Folder::Unified(String::new()));
+    for t in both.into_iter().flat_map(|l| l.threads.iter().take(size)) {
+        if !inbox.iter().any(|x| x.id == t.id) {
+            inbox.push(t.clone());
+        }
+    }
     // (the way Gmail has them, without what's only here: a message on its way, a change that may
     // still fail)
     inbox.retain_mut(|t| {
@@ -588,6 +607,7 @@ pub fn save_cache(acct: &Account) {
         written: acct.written.clone(),
         tabs_seen: acct.tabs_seen.clone(),
         all_mail: true,
+        further: both.is_some_and(|l| l.next.is_some() || l.threads.len() > size),
     };
     if let Ok(s) = serde_json::to_string(&c) {
         crate::config::write_atomic(&cache_path(&acct.info.email), s);

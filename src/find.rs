@@ -525,7 +525,7 @@ impl App {
         if focused {
             ui.painter().add(egui::epaint::Shadow { offset: [0, 1], blur: 6, spread: 0, color: Color32::from_black_alpha(70) }.as_shape(sr, round));
         }
-        ui.painter().rect_filled(sr, round, if focused { pal.search_focus } else { pal.search });
+        ui.painter().rect_filled(sr, round, if focused { pal.search_focus } else { pal.boxed });
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(sr.shrink2(vec2(6.0, 4.0))).layout(Layout::left_to_right(Align::Center)));
         let ui = &mut child;
         ui.spacing_mut().item_spacing.x = 4.0;
@@ -610,7 +610,7 @@ impl App {
                 // (nothing was searched for yet)
                 te.request_focus();
             } else {
-                self.acts.push(Act::Go(if self.folder.is_unified() { Folder::Unified(String::new()) } else { crate::mail::HOME }));
+                self.acts.push(Act::Search(String::new()));
             }
         }
         if button(ui, 28.0, "options", icon::TUNE, "Show search options").clicked() {

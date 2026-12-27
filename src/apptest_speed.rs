@@ -42,6 +42,47 @@ fn moved(p: Pos2) -> Event {
     Event::PointerMoved(p)
 }
 
+/// A gradient behind everything against one color, in a big window. They take turns, and it's the
+/// quickest frames that count: whatever else the PC does then doesn't change the answer.
+#[test]
+#[ignore]
+fn how_fast_are_gradients() {
+    use crate::config::ThemePref;
+    println!("milliseconds a frame: one in ten is quicker than the first, half are quicker than the second");
+    for theme in [ThemePref::Dark, ThemePref::Light] {
+        let mut desks = ["default", "afterglow"].map(|colors| {
+            let mut d = desk(&format!("speed{colors}"), |s| mails(s, 60), |s| (s.theme, s.colors) = (theme, colors.into()));
+            d.w.resize(2560.0, 1377.0);
+            d.w.run(1.0);
+            (colors, d, vec![[vec![], vec![]]; 3])
+        });
+        for _ in 0..12 {
+            for (_, d, took) in &mut desks {
+                for (what, took) in took.iter_mut().enumerate() {
+                    for k in 0..20 {
+                        d.w.frame(match what {
+                            0 => vec![],
+                            1 => vec![moved(pos2(700.0, 130.0 + k as f32 * 30.0))],
+                            _ => vec![wheel(if k < 10 { -60.0 } else { 60.0 })],
+                        });
+                        took[0].push(d.w.took);
+                        took[1].push(d.w.draw_time());
+                    }
+                }
+            }
+        }
+        for (colors, _, took) in &mut desks {
+            for (what, took) in ["the list, nothing moves", "the mouse goes over the rows", "the list scrolls"].iter().zip(took) {
+                let [ui, draw] = took.each_mut().map(|v| {
+                    v.sort();
+                    format!("{:6.2} {:6.2}", v[v.len() / 10].as_secs_f64() * 1000.0, v[v.len() / 2].as_secs_f64() * 1000.0)
+                });
+                println!("{colors:<10} {what:<30} ui {ui}   drawing {draw}");
+            }
+        }
+    }
+}
+
 #[test]
 #[ignore]
 fn how_fast() {

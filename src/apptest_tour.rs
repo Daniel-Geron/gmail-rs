@@ -379,10 +379,10 @@ fn dark() {
 
 #[test]
 fn light() {
-    tour("light", (1100.0, 700.0), |s| s.theme = ThemePref::Light);
+    tour("light", (1100.0, 700.0), |s| (s.theme, s.colors) = (ThemePref::Light, "peach".into()));
 }
 
 #[test]
 fn small() {
-    tour("small", (760.0, 560.0), |s| s.theme = ThemePref::Dark);
+    tour("small", (760.0, 560.0), |s| (s.theme, s.colors) = (ThemePref::Dark, "afterglow".into()));
 }

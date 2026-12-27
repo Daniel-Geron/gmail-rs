@@ -24,10 +24,11 @@ impl App {
         if resp.hovered() {
             ui.painter().rect_filled(r.translate(vec2(0.0, 1.5)).expand(1.0), CornerRadius::same(17), Color32::from_black_alpha(30));
         }
-        ui.painter().rect_filled(r, CornerRadius::same(16), pal.compose);
-        crate::bidi::text(ui.painter(), egui::pos2(r.left() + 28.0, r.center().y), Align2::CENTER_CENTER, icon::PENCIL, icon_font(18.0), pal.compose_text);
+        let (fill, color) = pal.compose_btn();
+        crate::ground::bar(ui.painter(), r, 16, fill);
+        crate::bidi::text(ui.painter(), egui::pos2(r.left() + 28.0, r.center().y), Align2::CENTER_CENTER, icon::PENCIL, icon_font(18.0), color);
         if !collapsed {
-            crate::bidi::text(ui.painter(), egui::pos2(r.left() + 52.0, r.center().y), Align2::LEFT_CENTER, "Compose", crate::theme::medium(14.0), pal.compose_text);
+            crate::bidi::text(ui.painter(), egui::pos2(r.left() + 52.0, r.center().y), Align2::LEFT_CENTER, "Compose", crate::theme::medium(14.0), color);
         }
         if resp.tip("Compose (c)").clicked() {
             self.acts.push(Act::ComposeNew);
@@ -314,14 +315,14 @@ impl App {
         let collapsed = self.nav_small();
         let w = if collapsed { 56.0 } else { 240.0 };
         let (r, resp) = ui.allocate_exact_size(vec2(w, 32.0), Sense::click());
-        let fill = if on { pal.nav_on } else if resp.hovered() { pal.hover } else { Color32::TRANSPARENT };
+        let fill = if on { pal.here } else if resp.hovered() { pal.hover } else { Color32::TRANSPARENT };
         if collapsed {
             let c = egui::Rect::from_center_size(r.center(), vec2(56.0, 32.0));
             ui.painter().rect_filled(c, CornerRadius::same(16), fill);
         } else {
             ui.painter().rect_filled(r, CornerRadius::same(16), fill);
         }
-        let fg = if on { pal.nav_on_text } else { pal.text };
+        let fg = if on { pal.here_text } else { pal.text };
         let strong = on || count > 0 && bold_count;
         let indent = color.map_or(0.0, |(_, d)| d as f32 * 12.0);
         let ix = if collapsed { r.center().x } else { r.left() + 26.0 + 10.0 + indent };

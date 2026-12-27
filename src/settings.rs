@@ -8,6 +8,8 @@ use crate::theme::{font, icon};
 use crate::widgets::{avatar, boxed, hline};
 use egui::{Margin, RichText, vec2};
 
+const THEMES_TAB: u8 = 6;
+
 impl App {
     pub fn settings_ui(&mut self, ui: &mut egui::Ui) {
         let pal = self.pal;
@@ -19,7 +21,7 @@ impl App {
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-                for (i, name) in ["General", "Labels", "Inbox", "Accounts", "Filters and Blocked Addresses", "Notifications"].iter().enumerate() {
+                for (i, name) in ["General", "Labels", "Inbox", "Accounts", "Filters and Blocked Addresses", "Notifications", "Themes"].iter().enumerate() {
                     const PAD: f32 = 16.0;
                     let on = self.settings_tab == i as u8;
                     let g = crate::bidi::no_wrap(ui.painter(), *name, crate::theme::medium(14.0), egui::Color32::PLACEHOLDER);
@@ -65,6 +67,7 @@ impl App {
                     2 => self.inbox_tab(ui),
                     3 => self.accounts_tab(ui),
                     4 => self.filters_tab(ui),
+                    THEMES_TAB => self.themes_tab(ui),
                     _ => self.notify_tab(ui),
                 }
             });
@@ -192,41 +195,18 @@ impl App {
 
     fn general_tab(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        let mut theme = self.s.theme;
-        self.row(ui, "Theme:", |ui| {
-            ui.horizontal_wrapped(|ui| {
-                crate::widgets::radio_value(ui, &mut theme, ThemePref::System, "Same as Windows");
-                crate::widgets::radio_value(ui, &mut theme, ThemePref::Light, "Light");
-                crate::widgets::radio_value(ui, &mut theme, ThemePref::Dark, "Dark");
-            });
-        });
-        if theme != self.s.theme {
-            self.s.theme = theme;
-            ctx.set_theme(match theme {
-                ThemePref::System => egui::ThemePreference::System,
-                ThemePref::Light => egui::ThemePreference::Light,
-                ThemePref::Dark => egui::ThemePreference::Dark,
-            });
-        }
-        let mut colors = self.s.colors.clone();
-        let dark = self.pal.dark;
-        let accent = self.pal.accent;
         let dim = self.pal.dim;
+        self.light_row(ui);
+        let mut other = false;
         self.row(ui, "Colors:", |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(12.0, 12.0);
-                for (id, name, _, _) in crate::theme::THEMES {
-                    if theme_card(ui, id, name, dark, colors == id, accent).clicked() {
-                        colors = id.to_string();
-                    }
-                }
+            ui.horizontal(|ui| {
+                ui.label(crate::theme::theme_name(&self.s.colors));
+                ui.add_space(8.0);
+                other = crate::widgets::link(ui, &self.pal, None, "Choose a theme").clicked();
             });
-            ui.label(RichText::new("Each theme has a light and a dark version, picked by the setting above.").color(dim).size(12.0));
         });
-        if colors != self.s.colors {
-            self.s.colors = colors;
-            crate::theme::setup_style(&ctx, &self.s.colors);
-            self.pal = crate::theme::pal(dark, &self.s.colors);
+        if other {
+            self.settings_tab = THEMES_TAB;
         }
         let mut zoom = self.s.zoom;
         self.row(ui, "Zoom:", |ui| {
@@ -373,6 +353,53 @@ impl App {
         self.vacation_row(ui);
     }
 
+    /// Light or dark.
+    fn light_row(&mut self, ui: &mut egui::Ui) {
+        let mut theme = self.s.theme;
+        self.row(ui, "Theme:", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                crate::widgets::radio_value(ui, &mut theme, ThemePref::System, "Same as Windows");
+                crate::widgets::radio_value(ui, &mut theme, ThemePref::Light, "Light");
+                crate::widgets::radio_value(ui, &mut theme, ThemePref::Dark, "Dark");
+            });
+        });
+        if theme != self.s.theme {
+            self.s.theme = theme;
+            ui.ctx().set_theme(match theme {
+                ThemePref::System => egui::ThemePreference::System,
+                ThemePref::Light => egui::ThemePreference::Light,
+                ThemePref::Dark => egui::ThemePreference::Dark,
+            });
+        }
+    }
+
+    /// All the colors there are, each with a small picture of the window in them.
+    fn themes_tab(&mut self, ui: &mut egui::Ui) {
+        self.light_row(ui);
+        let pal = self.pal;
+        ui.label(RichText::new("Each theme has a light and a dark version, picked by the setting above.").color(pal.dim).size(12.0));
+        let mut chosen = None;
+        for (group, looks) in crate::theme::THEMES {
+            ui.add_space(14.0);
+            ui.label(RichText::new(group).font(crate::theme::medium(16.0)).color(pal.text));
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(14.0, 14.0);
+                for look in looks {
+                    if theme_card(ui, look, pal.dark, self.s.colors == look.id, pal.accent).clicked() {
+                        chosen = Some(look.id);
+                    }
+                }
+            });
+        }
+        ui.add_space(24.0);
+        if let Some(id) = chosen.filter(|id| self.s.colors != *id) {
+            self.s.colors = id.to_string();
+            crate::theme::setup_style(ui.ctx(), id);
+            self.pal = crate::theme::pal(pal.dark, id);
+        }
+    }
+
     fn inbox_tab(&mut self, ui: &mut egui::Ui) {
         let me = self.me();
         let mut tabs = self.s.tabs(&me);
@@ -394,6 +421,13 @@ impl App {
             let c = self.cur;
             self.load_labels(c);
         }
+        let (mut last, dim) = (self.s.start_in_last, self.pal.dim);
+        self.row(ui, "Start with:", |ui| {
+            crate::widgets::radio_value(ui, &mut last, true, "The inbox you were in last (All inboxes, All Mail or Inbox)");
+            crate::widgets::radio_value(ui, &mut last, false, "All Mail");
+            ui.label(RichText::new("A click on \"gmail-rs\" at the top left goes there, too.").color(dim).size(12.0));
+        });
+        self.s.start_in_last = last;
     }
 
     fn accounts_tab(&mut self, ui: &mut egui::Ui) {
@@ -610,32 +644,41 @@ fn sound_list(ui: &mut egui::Ui, pal: &crate::theme::Pal, salt: &str, cur: &mut 
 }
 
 /// A small picture of the window in a theme: background, side bar, list rows, search, accent.
-fn theme_card(ui: &mut egui::Ui, id: &str, name: &str, dark: bool, on: bool, ring: egui::Color32) -> egui::Response {
+fn theme_card(ui: &mut egui::Ui, look: &crate::theme::Look, dark: bool, on: bool, ring: egui::Color32) -> egui::Response {
     use egui::{CornerRadius, Rect, Sense, Stroke, pos2};
-    let p = crate::theme::pal(dark, id);
-    let (r, resp) = ui.allocate_exact_size(vec2(112.0, 92.0), Sense::click());
-    let pic = Rect::from_min_size(r.min, vec2(112.0, 68.0));
+    let (r, resp) = ui.allocate_exact_size(vec2(122.0, 100.0), Sense::click());
+    if !ui.is_rect_visible(r) {
+        return resp;
+    }
+    let p = crate::theme::pal(dark, look.id);
+    let pic = Rect::from_min_size(r.min, vec2(r.width(), 76.0));
     let painter = ui.painter();
-    painter.rect_filled(pic, CornerRadius::same(10), p.bg);
+    if p.sweeps() {
+        let at = p.ground.colors();
+        painter.add(crate::ground::painted(pic, 10, painter.pixels_per_point(), |q| at((q.x - pic.left()) / pic.width(), (q.y - pic.top()) / pic.height())));
+    } else {
+        painter.rect_filled(pic, 10.0, p.bg);
+    }
+    let bar = |x: f32, y: f32, w: f32, h: f32, c: egui::Color32| {
+        painter.rect_filled(Rect::from_min_size(pic.min + vec2(x, y), vec2(w, h)), CornerRadius::same((h / 2.0).ceil() as u8), c);
+    };
     // side bar: compose button + selected item
-    painter.rect_filled(Rect::from_min_size(pic.min + vec2(8.0, 8.0), vec2(26.0, 10.0)), CornerRadius::same(4), p.compose);
-    painter.rect_filled(Rect::from_min_size(pic.min + vec2(6.0, 24.0), vec2(30.0, 7.0)), CornerRadius::same(4), p.nav_on);
-    for i in 0..3 {
-        painter.rect_filled(Rect::from_min_size(pic.min + vec2(10.0, 36.0 + i as f32 * 8.0), vec2(20.0, 3.0)), CornerRadius::same(2), p.faint);
+    crate::ground::bar(painter, Rect::from_min_size(pic.min + vec2(8.0, 8.0), vec2(27.0, 11.0)), 4, p.compose_btn().0);
+    bar(6.0, 26.0, 32.0, 8.0, p.here);
+    for i in 0..4 {
+        bar(10.0, 40.0 + i as f32 * 8.0, 22.0, 3.0, if p.sweeps() { p.dim.gamma_multiply(0.75) } else { p.faint });
     }
     // search bar and the list panel
-    painter.rect_filled(Rect::from_min_size(pic.min + vec2(42.0, 7.0), vec2(48.0, 10.0)), CornerRadius::same(5), p.search);
-    painter.circle_filled(pos2(pic.right() - 11.0, pic.top() + 12.0), 5.0, p.accent);
-    let list = Rect::from_min_max(pic.min + vec2(42.0, 22.0), pic.max - vec2(6.0, 6.0));
-    painter.rect_filled(list, CornerRadius::same(5), p.panel);
-    for i in 0..4 {
-        let y = list.top() + 5.0 + i as f32 * 9.0;
+    bar(44.0, 7.0, 54.0, 11.0, p.boxed);
+    painter.circle_filled(pos2(pic.right() - 12.0, pic.top() + 12.5), 5.5, p.accent);
+    let list = Rect::from_min_max(pic.min + vec2(44.0, 24.0), pic.max - vec2(6.0, 6.0));
+    painter.rect_filled(list, CornerRadius::same(5), p.sheet);
+    for i in 0..5 {
         let unread = i % 2 == 0;
-        painter.rect_filled(Rect::from_min_size(pos2(list.left() + 5.0, y), vec2(if unread { 40.0 } else { 34.0 }, 4.0)), CornerRadius::same(2), if unread { p.text } else { p.faint });
+        bar(50.0, 29.0 + i as f32 * 8.5, if unread { 46.0 } else { 38.0 }, 4.0, if unread { p.text } else { p.faint });
     }
-    painter.rect_stroke(pic, CornerRadius::same(10), if on { Stroke::new(3.0, ring) } else if resp.hovered() { Stroke::new(2.0, p.line.gamma_multiply(1.5)) } else { Stroke::new(1.0, p.line) }, egui::StrokeKind::Outside);
-    let style = ui.style();
-    let txt = style.visuals.widgets.noninteractive.fg_stroke.color;
-    painter.text(pos2(r.center().x, pic.bottom() + 12.0), egui::Align2::CENTER_CENTER, name, crate::theme::font(13.0), if on { ring } else { txt });
+    painter.rect_stroke(pic, CornerRadius::same(10), if on { Stroke::new(3.0, ring) } else if crate::widgets::lit(&resp) { Stroke::new(2.0, ring.gamma_multiply(0.6)) } else { Stroke::new(1.0, p.line) }, egui::StrokeKind::Outside);
+    let txt = ui.visuals().widgets.noninteractive.fg_stroke.color;
+    painter.text(pos2(r.center().x, pic.bottom() + 13.0), egui::Align2::CENTER_CENTER, look.name, crate::theme::font(13.0), if on { ring } else { txt });
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }

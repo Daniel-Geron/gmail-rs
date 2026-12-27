@@ -1385,7 +1385,7 @@ impl App {
                 }
                 if crate::widgets::link(ui, &pal, None, "Vacation settings").clicked() {
                     if i != self.cur {
-                        self.acts.push(Act::Switch(i));
+                        self.acts.push(Act::Visit(i));
                     }
                     self.acts.push(Act::Settings);
                     (self.settings_tab, self.settings_to) = (0, "Vacation responder:");
@@ -1517,7 +1517,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let chosen = if name.trim().is_empty() { subject.clone() } else { name.trim().to_string() };
-                        if (pill(ui, "Save", None, pal.accent, pal.accent_text).clicked() || enter) && !chosen.is_empty() {
+                        if (pill(ui, "Save", None, pal.main, pal.main_text).clicked() || enter) && !chosen.is_empty() {
                             self.acts.push(Act::SaveTemplate { compose: *compose, name: chosen, replace: None });
                             *keep = false;
                         }
@@ -1551,7 +1551,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let good = *own || !name.trim().is_empty();
-                        let ok = ui.add_enabled_ui(good, |ui| pill(ui, "Save changes", None, pal.accent, pal.accent_text).clicked()).inner;
+                        let ok = ui.add_enabled_ui(good, |ui| pill(ui, "Save changes", None, pal.main, pal.main_text).clicked()).inner;
                         if good && (ok || enter) {
                             self.acts.push(Act::SetSentName { acct: acct.clone(), name: if *own { String::new() } else { name.trim().to_string() } });
                             *keep = false;
@@ -1604,7 +1604,7 @@ impl App {
         let mut out = None;
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if pill(ui, ok, None, pal.accent, pal.accent_text).clicked() {
+                if pill(ui, ok, None, pal.main, pal.main_text).clicked() {
                     match p.at() {
                         Err(e) => self.acts.push(Act::Toast(e.into())),
                         Ok(at) => {

@@ -24,7 +24,7 @@ fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
 
 /// A color in OKLab. Colors are mixed there because they stay bright on the way from one to the
 /// other; in RGB they turn grayish.
-fn lab(c: u32) -> [f32; 3] {
+pub(crate) fn lab(c: u32) -> [f32; 3] {
     let [r, g, b] = rgb(c).map(|v| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) });
     let l = (0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b).cbrt();
     let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
@@ -33,7 +33,7 @@ fn lab(c: u32) -> [f32; 3] {
 }
 
 /// The RGB of a color in OKLab.
-fn unlab([k, u, v]: [f32; 3]) -> [f32; 3] {
+pub(crate) fn unlab([k, u, v]: [f32; 3]) -> [f32; 3] {
     let l = (k + 0.396_337_78 * u + 0.215_803_76 * v).powi(3);
     let m = (k - 0.105_561_346 * u - 0.063_854_17 * v).powi(3);
     let s = (k - 0.089_484_18 * u - 1.291_485_5 * v).powi(3);

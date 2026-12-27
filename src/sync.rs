@@ -73,7 +73,7 @@ fn confirm<M: InThread>(recent: &mut Vec<Recent>, acct: &str, thread: &str, mess
 }
 
 /// Whether a conversation belongs in a folder, by its labels.
-fn belongs(folder: &Folder, tabs: bool, t: &ThreadSummary) -> bool {
+pub(crate) fn belongs(folder: &Folder, tabs: bool, t: &ThreadSummary) -> bool {
     let away = |m: &MsgMeta| m.labels.iter().any(|l| l == TRASH || l == SPAM);
     let with = |label: &str| t.messages.iter().any(|m| !away(m) && m.labels.iter().any(|l| l == label));
     match folder {
@@ -708,6 +708,10 @@ impl App {
             let oldest = threads.iter().map(|t| t.date()).min().unwrap_or(i64::MAX);
             let further = next.is_some();
             let mut old = std::mem::take(&mut list.threads);
+            // (between those from the last time the app ran and these there can be a gap)
+            if std::mem::take(&mut list.past) {
+                old.clear();
+            }
             old.retain(|t| !fresh.contains(&t.id) && (page > 0 || further && t.date() < oldest));
             if page > 0 {
                 old.append(&mut threads);
@@ -732,7 +736,7 @@ impl App {
         }
         self.note_totals(i);
         if folder == mail::HOME && page == 0 && !more {
-            mail::save_cache(&self.accts[i]);
+            mail::save_cache(&self.accts[i], self.s.rows());
         }
         if is_current && !folder.is_unified() && !self.all_matching {
             self.selected.retain(|id| self.accts[i].lists[&folder].threads.iter().any(|t| t.id == *id));
@@ -817,7 +821,7 @@ impl App {
             let w = a.written.entry(email).or_default();
             *w = (w.0.max(n), w.1.max(last));
         }
-        mail::save_cache(a);
+        mail::save_cache(a, self.s.rows());
     }
 }
 

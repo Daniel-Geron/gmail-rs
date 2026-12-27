@@ -13,11 +13,18 @@ struct Place {
     settings: bool,
 }
 
+/// A place, and the account one was in then (see [`App::visit`]).
+#[derive(Clone, Debug)]
+struct Stop {
+    at: Place,
+    home: String,
+}
+
 #[derive(Default)]
 pub struct Trail {
-    here: Option<Place>,
-    back: Vec<Place>,
-    ahead: Vec<Place>,
+    here: Option<Stop>,
+    back: Vec<Stop>,
+    ahead: Vec<Stop>,
 }
 
 impl App {
@@ -28,13 +35,16 @@ impl App {
         Some(Place { acct: self.accts.get(i)?.info.email.clone(), folder: self.folder.clone(), page, open: self.open.clone(), settings: self.page == Page::Settings })
     }
 
+    fn stop(&self) -> Option<Stop> {
+        Some(Stop { at: self.place()?, home: self.accts.get(self.home_cur)?.info.email.clone() })
+    }
+
     /// Takes note of where one has come to, however that was. Once a frame.
     pub fn note_place(&mut self) {
-        let now = self.place();
-        if now == self.trail.here {
-            return;
-        }
-        if let Some(was) = std::mem::replace(&mut self.trail.here, now) {
+        let now = self.stop();
+        let same = now.as_ref().map(|s| &s.at) == self.trail.here.as_ref().map(|s| &s.at);
+        let was = std::mem::replace(&mut self.trail.here, now);
+        if let Some(was) = was.filter(|_| !same) {
             self.trail.back.push(was);
             let n = self.trail.back.len();
             self.trail.back.drain(..n.saturating_sub(100));
@@ -48,10 +58,13 @@ impl App {
             let t = &mut self.trail;
             let Some(p) = (if forward { &mut t.ahead } else { &mut t.back }).pop() else { return };
             // (its account may have been signed out)
-            let Some(i) = self.idx_of(&p.acct) else { continue };
+            let Some(i) = self.idx_of(&p.at.acct) else { continue };
             let was = self.trail.here.take();
-            self.show_place(i, &p);
-            self.trail.here = self.place();
+            if let Some(home) = self.idx_of(&p.home) {
+                self.live_in(home);
+            }
+            self.show_place(i, &p.at);
+            self.trail.here = self.stop();
             if let Some(w) = was {
                 if forward { &mut self.trail.back } else { &mut self.trail.ahead }.push(w);
             }
@@ -60,12 +73,11 @@ impl App {
     }
 
     fn show_place(&mut self, i: usize, p: &Place) {
-        let at = self.place();
-        if at.as_ref().is_none_or(|a| a.acct != p.acct) {
-            self.switch(i);
-        }
-        if at.is_none_or(|a| (&a.acct, &a.folder, a.page) != (&p.acct, &p.folder, p.page)) {
-            self.go(p.folder.clone(), Some(p.page));
+        if self.place().is_none_or(|a| (&a.acct, &a.folder, a.page) != (&p.acct, &p.folder, p.page)) {
+            self.show(i, p.folder.clone(), Some(p.page));
+            if p.folder.is_unified() || i == self.home_cur {
+                self.note_inbox(&p.folder);
+            }
         }
         self.page = if p.settings { Page::Settings } else { Page::Mail };
         match &p.open {

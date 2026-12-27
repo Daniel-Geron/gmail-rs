@@ -240,6 +240,11 @@ pub struct Settings {
     pub download_dir: String,
     /// Where the last download went: the "Save as" window starts there.
     pub last_download_dir: String,
+    /// The app starts with the inbox one was in last, and a click on its name goes there. Off:
+    /// All Mail.
+    pub start_in_last: bool,
+    /// ... which is this one: All inboxes, or an account's Inbox or All Mail.
+    pub last_inbox: crate::mail::Folder,
     /// Made-up accounts (`--demo`): these settings must never replace the real ones.
     #[serde(skip)]
     pub demo: bool,
@@ -296,6 +301,8 @@ impl Default for Settings {
             ask_download: true,
             download_dir: String::new(),
             last_download_dir: String::new(),
+            start_in_last: true,
+            last_inbox: crate::mail::HOME,
             demo: false,
             unread: false,
         }
@@ -342,6 +349,11 @@ impl Settings {
         if let Ok(t) = serde_json::to_string_pretty(self) {
             let _ = crate::disk::keep(path, t.as_bytes());
         }
+    }
+
+    /// How many conversations a page has.
+    pub fn rows(&self) -> usize {
+        self.page_size.clamp(10, 100) as usize
     }
 
     /// When they were last saved, by the window or the helper.

@@ -864,13 +864,13 @@ impl App {
                         }
                         match &at {
                             State::Waiting(e, _) if signed_out(e) => {
-                                if pill(ui, "Sign in", None, pal.accent, pal.accent_text).clicked() {
+                                if pill(ui, "Sign in", None, pal.main, pal.main_text).clicked() {
                                     self.acts.push(Act::SignInAs(from.clone()));
                                     *keep = false;
                                 }
                             }
                             State::Waiting(..) => {
-                                if pill(ui, "Try now", None, pal.accent, pal.accent_text).clicked() {
+                                if pill(ui, "Try now", None, pal.main, pal.main_text).clicked() {
                                     self.try_now(&key);
                                 }
                             }

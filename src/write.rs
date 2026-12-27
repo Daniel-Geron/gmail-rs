@@ -1331,7 +1331,7 @@ impl App {
             }
         }
         let busy = c.ui.send_after;
-        let g = crate::bidi::no_wrap(ui.painter(), if busy { "Sending…" } else { "Send" }, crate::theme::medium(14.0), pal.accent_text);
+        let g = crate::bidi::no_wrap(ui.painter(), if busy { "Sending…" } else { "Send" }, crate::theme::medium(14.0), pal.main_text);
         let (sr, send) = ui.allocate_exact_size(vec2(g.size().x + 32.0, 36.0), Sense::click());
         let (mr, more) = ui.allocate_exact_size(vec2(30.0, 36.0), Sense::click());
         c.ui.send_id = Some(send.id);
@@ -1341,12 +1341,15 @@ impl App {
             ctx.request_repaint();
         }
         ctx.memory_mut(|m| m.set_focus_lock_filter(send.id, egui::EventFilter { tab: true, escape: true, ..Default::default() }));
-        for (r, resp, round) in [(sr, &send, CornerRadius { nw: 18, sw: 18, ne: 0, se: 0 }), (mr, &more, CornerRadius { nw: 0, sw: 0, ne: 18, se: 18 })] {
-            ui.painter().rect_filled(r, round, if resp.hovered() { mix(pal.accent, pal.accent_text, 0.1) } else { pal.accent });
+        // (a gradient goes through both halves)
+        let [from, to] = pal.main;
+        let middle = crate::ground::way(from, to)(sr.width() / (sr.width() + mr.width()));
+        for (r, resp, round, fill) in [(sr, &send, CornerRadius { nw: 18, sw: 18, ne: 0, se: 0 }, [from, middle]), (mr, &more, CornerRadius { nw: 0, sw: 0, ne: 18, se: 18 }, [middle, to])] {
+            crate::ground::bar(ui.painter(), r, round, if resp.hovered() { fill.map(|c| mix(c, pal.main_text, 0.1)) } else { fill });
         }
-        ui.painter().vline(sr.right(), sr.top() + 8.0..=sr.bottom() - 8.0, Stroke::new(1.0, pal.accent_text.gamma_multiply(0.45)));
-        ui.painter().galley(pos2(sr.left() + 18.0, sr.center().y - g.size().y / 2.0), g, pal.accent_text);
-        triangle(ui.painter(), mr.center() - vec2(1.0, 0.0), pal.accent_text);
+        ui.painter().vline(sr.right(), sr.top() + 8.0..=sr.bottom() - 8.0, Stroke::new(1.0, pal.main_text.gamma_multiply(0.45)));
+        ui.painter().galley(pos2(sr.left() + 18.0, sr.center().y - g.size().y / 2.0), g, pal.main_text);
+        triangle(ui.painter(), mr.center() - vec2(1.0, 0.0), pal.main_text);
         if send.has_focus() {
             ui.painter().rect_stroke(sr.union(mr).expand(2.0), CornerRadius::same(20), Stroke::new(2.0, pal.text), StrokeKind::Outside);
         }
@@ -1779,7 +1782,7 @@ impl App {
         let names: Vec<(u64, String)> = self.composes.iter().filter(|c| hidden.contains(&c.id)).map(|c| (c.id, c.title())).collect();
         egui::Area::new(Id::new("compose_more")).fixed_pos(pos2(right - 48.0, ctx.content_rect().bottom() - 36.0)).order(egui::Order::Foreground).show(ctx, |ui| {
             let (r, resp) = ui.allocate_exact_size(vec2(48.0, 36.0), Sense::click());
-            ui.painter().rect_filled(r, CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 }, if pal.dark { pal.compose } else { pal.row_read });
+            crate::ground::bar(ui.painter(), r, CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 }, pal.bar);
             ui.painter().text(r.center() - vec2(9.0, 0.0), Align2::CENTER_CENTER, icon::CHAT, icon_font(14.0), pal.dim);
             ui.painter().text(r.center() + vec2(11.0, 0.0), Align2::CENTER_CENTER, hidden.len(), bold(13.0), pal.text);
             let resp = resp.tip("More messages being written");
@@ -1866,7 +1869,7 @@ impl App {
     fn title_bar(&mut self, ui: &mut Ui, c: &mut Compose, bar: Rect, round: CornerRadius, out: &mut Vec<Do>) {
         let pal = self.pal;
         let resp = ui.interact(bar, Id::new(("compose_bar", c.id)), Sense::click());
-        ui.painter().rect_filled(bar, round, if pal.dark { pal.compose } else { pal.row_read });
+        crate::ground::bar(ui.painter(), bar, round, pal.bar);
         let max = c.maximized && !c.minimized;
         let mut x = bar.right() - 22.0;
         for (k, ic, tip) in [(0, icon::CLOSE, "Save & close (Esc)"), (1, if max { icon::SHRINK } else { icon::EXPAND }, if max { "Exit full screen" } else { "Full screen" }), (2, icon::MINIMIZE, if c.minimized { "Restore" } else { "Minimize" })] {

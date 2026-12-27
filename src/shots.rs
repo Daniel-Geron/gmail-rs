@@ -89,7 +89,7 @@ pub fn draw(html: &str, text: bool, w: f32, dark: bool, images: bool) -> image::
         let prims = ctx.tessellate(out.shapes, 1.0);
         let (wi, hi) = (w as usize, h as usize);
         let mut buf = vec![0u32; wi * hi];
-        crate::raster::paint_frame(&mut buf, wi, hi, 0xffffff, &mut tex, &prims, 1.0);
+        crate::raster::paint_frame(&mut buf, wi, hi, crate::ground::Ground::Flat(egui::Color32::WHITE), &mut tex, &prims, 1.0);
         return image::RgbImage::from_fn(wi as u32, hi as u32, |x, y| {
             let p = buf[y as usize * wi + x as usize];
             image::Rgb([(p >> 16) as u8, (p >> 8) as u8, p as u8])
@@ -183,7 +183,7 @@ fn ui_shots() {
             let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
             let (wi, hi) = ((w * out.pixels_per_point) as usize, (h * out.pixels_per_point) as usize);
             let mut buf = vec![0u32; wi * hi];
-            crate::raster::paint_frame(&mut buf, wi, hi, 0, &mut tex, &prims, out.pixels_per_point);
+            crate::raster::paint_frame(&mut buf, wi, hi, crate::ground::Ground::of(&ctx), &mut tex, &prims, out.pixels_per_point);
             let img = image::RgbImage::from_fn(wi as u32, hi as u32, |x, y| {
                 let p = buf[y as usize * wi + x as usize];
                 image::Rgb([(p >> 16) as u8, (p >> 8) as u8, p as u8])

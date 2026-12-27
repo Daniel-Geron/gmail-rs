@@ -448,7 +448,7 @@ impl App {
         }
         let Some(b) = button else { return false };
         let mut child = ui.new_child(UiBuilder::new().max_rect(Rect::from_center_size(c + vec2(0.0, 40.0), vec2(200.0, 40.0))).layout(Layout::top_down(Align::Center)));
-        crate::widgets::pill(&mut child, b, None, Color32::from_gray(60), Color32::WHITE).clicked()
+        crate::widgets::pill(&mut child, b, None, [Color32::from_gray(60); 2], Color32::WHITE).clicked()
     }
 
     fn picture_ui(&mut self, ui: &mut egui::Ui, area: Rect, key: &str, zoom: f32, by: f32) -> Rect {

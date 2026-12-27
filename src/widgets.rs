@@ -183,14 +183,14 @@ pub fn icon_at(ui: &mut Ui, r: Rect, id: egui::Id, icon: &str, tip: &str, size: 
     if tip.is_empty() { resp } else { resp.tip(tip) }
 }
 
-/// A filled rounded button ("Send", "Reply").
-pub fn pill(ui: &mut Ui, text: &str, icon: Option<&str>, fill: Color32, color: Color32) -> Response {
+/// A filled rounded button ("Save"). `fill`: from left to right.
+pub fn pill(ui: &mut Ui, text: &str, icon: Option<&str>, fill: [Color32; 2], color: Color32) -> Response {
     let galley = crate::bidi::no_wrap(ui.painter(), text.to_string(), medium(14.0), color);
     let iw = if icon.is_some() { 26.0 } else { 0.0 };
     let w = galley.size().x + 40.0 + iw;
     let (r, resp) = ui.allocate_exact_size(vec2(w, 36.0), Sense::click());
-    let f = if resp.hovered() { fill.gamma_multiply(0.92) } else { fill };
-    ui.painter().rect_filled(r, CornerRadius::same(18), f);
+    let f = if resp.hovered() { fill.map(|c| c.gamma_multiply(0.92)) } else { fill };
+    crate::ground::bar(ui.painter(), r, 18, f);
     if resp.hovered() {
         ui.painter().rect_filled(r, CornerRadius::same(18), Color32::from_white_alpha(10));
     }
@@ -213,7 +213,7 @@ pub fn ring(ui: &Ui, resp: &Response, round: u8) {
 
 /// The main button of a dialog; `ok`: whether it can be pressed yet.
 pub fn main_btn(ui: &mut Ui, pal: &crate::theme::Pal, ok: bool, text: &str) -> bool {
-    let (fill, color) = if ok { (pal.accent, pal.accent_text) } else { (pal.line, pal.dim) };
+    let (fill, color) = if ok { (pal.main, pal.main_text) } else { ([pal.line; 2], pal.dim) };
     pill(ui, text, None, fill, color).clicked() && ok
 }
 

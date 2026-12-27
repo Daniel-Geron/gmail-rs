@@ -81,6 +81,7 @@ mod find;
 mod folds;
 mod fonts;
 mod frames;
+mod ground;
 mod history;
 mod html;
 #[allow(dead_code)]
@@ -187,4 +188,11 @@ fn test_size() -> Option<[f32; 2]> {
     let v = std::env::var("UI_TEST_SIZE").ok()?;
     let mut it = v.split(',').filter_map(|n| n.trim().parse::<f32>().ok());
     Some([it.next()?, it.next()?])
+}
+
+/// Without it the exe asks for VCRUNTIME140.dll, and a PC that doesn't have that can't start it.
+/// (See `.cargo/config.toml`. A `RUSTFLAGS` variable would switch that off without a word.)
+#[test]
+fn brings_the_c_runtime_along() {
+    assert!(cfg!(target_feature = "crt-static"));
 }

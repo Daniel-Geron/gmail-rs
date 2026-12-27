@@ -14,7 +14,7 @@ impl App {
         let pal = self.pal;
         let ctx = ui.ctx().clone();
         egui::Panel::top("top")
-            .frame(Frame::new().fill(pal.bg).inner_margin(Margin { left: 8, right: 12, top: 8, bottom: 8 }))
+            .frame(Frame::new().inner_margin(Margin { left: 8, right: 12, top: 8, bottom: 8 }))
             .show_separator_line(false)
             .resizable(false)
             .show(ui, |ui| self.top_bar(ui));
@@ -25,16 +25,18 @@ impl App {
             .exact_size(if collapsed { 72.0 } else { 256.0 })
             .resizable(false)
             .show_separator_line(false)
-            .frame(Frame::new().fill(pal.bg).inner_margin(Margin { left: 8, right: 0, top: 0, bottom: 8 }))
+            .frame(Frame::new().inner_margin(Margin { left: 8, right: 0, top: 0, bottom: 8 }))
             .show(ui, |ui| {
                 if !self.nav_out {
                     self.nav_ui(ui);
                 }
             });
 
-        egui::CentralPanel::no_frame().frame(Frame::new().fill(pal.bg).inner_margin(Margin { left: 0, right: 16, top: 0, bottom: 16 })).show(ui, |ui| {
-            Frame::new().fill(pal.panel).corner_radius(CornerRadius::same(16)).show(ui, |ui| {
+        egui::CentralPanel::no_frame().frame(Frame::new().inner_margin(Margin { left: 0, right: 16, top: 0, bottom: 16 })).show(ui, |ui| {
+            let panel = Frame::new().fill(pal.sheet).corner_radius(CornerRadius::same(16)).show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
+                // (a page that slides in does so under the panel's edge)
+                ui.shrink_clip_rect(ui.max_rect());
                 // RustCord-style page motion: switching account, folder or settings fades the page
                 // in rising; the next/previous page and opening/closing a thread slide it sideways
                 let view = {
@@ -106,6 +108,8 @@ impl App {
                     }
                 });
             });
+            // (the rows of the list go into the corners)
+            ui.painter().add(crate::ground::corners(panel.response.rect, 16.0, ctx.pixels_per_point()));
         });
         if self.nav_out {
             // the whole column, over the list
@@ -114,7 +118,7 @@ impl App {
                 let shadow = egui::Shadow { offset: [3, 0], blur: 12, spread: 0, color: Color32::from_black_alpha(if pal.dark { 130 } else { 50 }) };
                 let round = CornerRadius { nw: 0, sw: 0, ne: 16, se: 16 };
                 ui.painter().add(shadow.as_shape(area, round));
-                ui.painter().rect_filled(area, round, pal.bg);
+                ui.painter().add(crate::ground::hole(area, round));
                 let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(area.min + vec2(8.0, 0.0), area.max - vec2(0.0, 8.0))));
                 self.nav_ui(&mut inner);
                 ui.advance_cursor_after_rect(area);
@@ -217,7 +221,7 @@ impl App {
             logo(ui, ir);
             crate::bidi::text(ui.painter(), egui::pos2(ir.right() + 8.0, r.center().y), Align2::LEFT_CENTER, "gmail-rs", font(22.0), pal.dim);
             if resp.clicked() {
-                self.acts.push(Act::Go(crate::mail::HOME));
+                self.acts.push(Act::Home);
             }
             ui.add_space((196.0 - ui.min_rect().width()).max(0.0) + 52.0);
             // search
@@ -255,7 +259,7 @@ impl App {
                     let info = a.info.clone();
                     let (r, resp) = ui.allocate_exact_size(vec2(chip_w, 46.0), Sense::click());
                     let open = self.account_menu;
-                    let bg = if resp.hovered() || open { pal.hover } else if wide { pal.search } else { Color32::TRANSPARENT };
+                    let bg = if resp.hovered() || open { pal.hover } else if wide { pal.boxed } else { Color32::TRANSPARENT };
                     ui.painter().rect_filled(r, CornerRadius::same(23), bg);
                     let ar = egui::Rect::from_center_size(egui::pos2(r.left() + 23.0, r.center().y), vec2(36.0, 36.0));
                     ui.painter().circle_stroke(ar.center(), 20.5, Stroke::new(2.5, pal.accent));
@@ -285,7 +289,7 @@ impl App {
                 if more > 0 {
                     let (r, resp) = ui.allocate_exact_size(vec2(42.0, 46.0), Sense::click());
                     let c = r.center();
-                    ui.painter().circle_filled(c, 18.0, if resp.hovered() { pal.hover } else { pal.search });
+                    ui.painter().circle_filled(c, 18.0, if resp.hovered() { pal.hover } else { pal.boxed });
                     ui.painter().circle_stroke(c, 18.0, Stroke::new(1.0, pal.line));
                     crate::bidi::text(ui.painter(), c, Align2::CENTER_CENTER, format!("+{more}"), bold(13.0), pal.text);
                     let hidden: Vec<String> = self.accts.iter().enumerate().filter(|(i, _)| *i != self.cur).skip(shown).map(|(_, a)| a.info.email.clone()).collect();
@@ -312,7 +316,7 @@ impl App {
                         let g = crate::bidi::no_wrap(ui.painter(), txt, bold(9.0), Color32::WHITE);
                         let bw = (g.size().x + 6.0).max(14.0);
                         let br = egui::Rect::from_min_size(egui::pos2(ar.right() - bw + 6.0, ar.top() - 5.0), vec2(bw, 14.0));
-                        ui.painter().rect_filled(br.expand(1.5), CornerRadius::same(9), pal.bg);
+                        ui.painter().add(crate::ground::hole(br.expand(1.5), 9));
                         ui.painter().rect_filled(br, CornerRadius::same(7), pal.red);
                         ui.painter().galley(br.center() - g.size() / 2.0, g, Color32::WHITE);
                     }
@@ -436,7 +440,7 @@ impl App {
 
     pub fn welcome_ui(&mut self, ui: &mut egui::Ui) {
         let pal = self.pal;
-        egui::CentralPanel::no_frame().frame(Frame::new().fill(pal.bg)).show(ui, |ui| {
+        egui::CentralPanel::no_frame().show(ui, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space((ui.available_height() * 0.22).max(20.0));
                 let (r, _) = ui.allocate_exact_size(vec2(72.0, 72.0), Sense::hover());
@@ -452,7 +456,7 @@ impl App {
                     if ui.button("Cancel").clicked() {
                         self.cancel_sign_in();
                     }
-                } else if pill(ui, "Sign in with Google", Some(icon::PERSON), pal.accent, pal.accent_text).clicked() {
+                } else if pill(ui, "Sign in with Google", Some(icon::PERSON), pal.main, pal.main_text).clicked() {
                     self.acts.push(Act::SignIn);
                 }
                 if let Some(e) = self.sign_in_error.as_ref().filter(|_| self.signing_in.is_none()) {
@@ -536,7 +540,7 @@ impl App {
                         // "me" may be another account by now
                         if let Some(i) = self.accts.iter().position(|a| a.info.email == *acct) {
                             if i != self.cur {
-                                self.acts.push(Act::Switch(i));
+                                self.acts.push(Act::Visit(i));
                             }
                             self.acts.push(Act::Open(thread.clone()));
                         }
@@ -891,7 +895,7 @@ impl App {
                 ui.add_space(18.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let yes = pill(ui, ok, None, pal.accent, pal.accent_text).clicked();
+                        let yes = pill(ui, ok, None, pal.main, pal.main_text).clicked();
                         let no = ui.button("Cancel");
                         if no.clicked() {
                             *keep = false;
@@ -910,7 +914,7 @@ impl App {
                 ui.add_space(18.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if pill(ui, "OK", None, pal.accent, pal.accent_text).clicked() || enter {
+                        if pill(ui, "OK", None, pal.main, pal.main_text).clicked() || enter {
                             *keep = false;
                         }
                     });
@@ -936,7 +940,7 @@ impl App {
                 ui.add_space(16.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if pill(ui, ok, None, pal.accent, pal.accent_text).clicked() || enter {
+                        if pill(ui, ok, None, pal.main, pal.main_text).clicked() || enter {
                             *keep = false;
                             if let (true, Some(url)) = (*one_click, http.clone()) {
                                 let (who, url2) = (who.clone(), url.clone());
@@ -972,7 +976,7 @@ impl App {
             }
             Popup::Help => {
                 help(ui, &pal);
-                if pill(ui, "Close", None, pal.accent, pal.accent_text).clicked() || enter {
+                if pill(ui, "Close", None, pal.main, pal.main_text).clicked() || enter {
                     *keep = false;
                 }
             }
@@ -1033,7 +1037,7 @@ impl App {
         let mut keep = true;
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let ok = ui.add_enabled_ui(good, |ui| pill(ui, if new { "Create" } else { "Save" }, None, pal.accent, pal.accent_text).clicked()).inner;
+                let ok = ui.add_enabled_ui(good, |ui| pill(ui, if new { "Create" } else { "Save" }, None, pal.main, pal.main_text).clicked()).inner;
                 if good && (ok || enter && !listed) {
                     self.acts.push(match id {
                         None => Act::NewLabel(full, apply.to_vec()),

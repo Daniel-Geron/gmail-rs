@@ -1,0 +1,4 @@
+# The C runtime goes into the exe. Otherwise it needs VCRUNTIME140.dll, which a fresh Windows
+# doesn't have, and there gmail-rs wouldn't start.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

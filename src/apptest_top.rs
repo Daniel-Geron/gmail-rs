@@ -17,6 +17,13 @@ impl Desk {
         self.w.toast().replace(['\u{2068}', '\u{2069}'], "")
     }
 
+    /// A click on the app's name.
+    pub(crate) fn name(&mut self) {
+        self.w.click(pos2(120.0, 32.0));
+        self.w.run(0.3);
+        self.calm();
+    }
+
     /// The × of it.
     fn cross(&self) -> egui::Pos2 {
         self.w.seen().into_iter().filter(|t| t.0 == icon::CLOSE && t.1.top() > 780.0).next_back().expect("a ×").1.center()
@@ -164,10 +171,9 @@ fn links_in_a_mail() {
 fn ways_through_the_top() {
     let mut d = desk("ways", |s| mails(s, 3), |_| {});
     d.go(Folder::Inbox);
-    d.w.click(pos2(120.0, 32.0));
-    d.w.run(0.3);
-    d.calm();
-    assert_eq!(d.app().folder, crate::mail::HOME);
+    d.go(Folder::Label(SENT.into()));
+    d.name();
+    assert_eq!(d.app().folder, Folder::Inbox);
     d.open("Subject 1");
     d.w.press('l');
     d.w.run(0.4);

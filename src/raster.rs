@@ -5,6 +5,7 @@
 //! as the GPU renderer. Rendering on the CPU means no OpenGL/DirectX driver is ever loaded,
 //! which is where most of the memory of a typical GPU-backed UI goes.
 
+use crate::ground::{Ground, HOLE, Laid};
 use egui::epaint::{ClippedPrimitive, ImageDelta, Mesh, Primitive, Vertex};
 use egui::{ImageData, TextureId};
 use std::collections::HashMap;
@@ -263,6 +264,39 @@ fn blend(dst: u32, s: [u8; 4]) -> u32 {
     r << 16 | g << 8 | b
 }
 
+/// The same color over many pixels, as [`blend`] does it with one, but seven times as fast. (Four at a
+/// time, in numbers of 16 bits and without a division. It's written out for the processor: left to
+/// the compiler, how fast it gets depends on what it's built together with.)
+fn veil(mut span: &mut [u32], s: [u8; 4]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        let mut fours = span.chunks_exact_mut(4);
+        // SAFETY: every 64-bit x86 processor has SSE2, and what's read and written are the 16 bytes
+        // of the four pixels.
+        unsafe {
+            let (zero, half) = (_mm_setzero_si128(), _mm_set1_epi16(128));
+            let inv = _mm_set1_epi16(255 - s[3] as i16);
+            let add = _mm_set1_epi32(i32::from_le_bytes([s[2], s[1], s[0], 0]));
+            // (x + 128 + (x + 128) / 256) / 256 is x / 255, rounded)
+            let less = |two| {
+                let x = _mm_add_epi16(_mm_mullo_epi16(two, inv), half);
+                _mm_srli_epi16::<8>(_mm_add_epi16(x, _mm_srli_epi16::<8>(x)))
+            };
+            for px in &mut fours {
+                let at = px.as_mut_ptr().cast::<__m128i>();
+                let d = _mm_loadu_si128(at);
+                let left = _mm_packus_epi16(less(_mm_unpacklo_epi8(d, zero)), less(_mm_unpackhi_epi8(d, zero)));
+                _mm_storeu_si128(at, _mm_adds_epu8(left, add));
+            }
+        }
+        span = fours.into_remainder();
+    }
+    for p in span {
+        *p = blend(*p, s);
+    }
+}
+
 impl Texture {
     #[inline(always)]
     fn sample(&self, u: f32, v: f32) -> [u8; 4] {
@@ -282,19 +316,20 @@ fn threads() -> usize {
     *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 12))
 }
 
-/// Clears and draws a whole frame, split into strips drawn on all CPU cores at once (each
+/// Draws a whole frame on its background, split into strips drawn on all CPU cores at once (each
 /// strip gets every primitive in order, clipped to its rows, so the result is the same as
 /// drawing it on one thread, just several times faster on big or high-DPI windows).
-pub fn paint_frame(buf: &mut [u32], w: usize, h: usize, clear_rgb: u32, textures: &mut Textures, prims: &[ClippedPrimitive], ppp: f32) {
+pub fn paint_frame(buf: &mut [u32], w: usize, h: usize, ground: Ground, textures: &mut Textures, prims: &[ClippedPrimitive], ppp: f32) {
     textures.prepare(prims, ppp);
     let textures = &*textures;
+    let ground = &Laid::new(ground, w, h, ppp);
     // small frames aren't worth the threads
     let n = if w * h < 200_000 { 1 } else { threads() };
     let band = h.div_ceil(n).max(1);
     if n == 1 {
         let mut t = Target { buf, w, h, y0: 0 };
-        clear(&mut t, clear_rgb);
-        paint(&mut t, textures, prims, ppp);
+        clear(&mut t, ground);
+        paint(&mut t, ground, textures, prims, ppp);
         return;
     }
     std::thread::scope(|s| {
@@ -302,21 +337,24 @@ pub fn paint_frame(buf: &mut [u32], w: usize, h: usize, clear_rgb: u32, textures
             s.spawn(move || {
                 let rows = chunk.len() / w;
                 let mut t = Target { buf: chunk, w, h: rows, y0: i * band };
-                clear(&mut t, clear_rgb);
-                paint(&mut t, textures, prims, ppp);
+                clear(&mut t, ground);
+                paint(&mut t, ground, textures, prims, ppp);
             });
         }
     });
 }
 
-pub fn clear(target: &mut Target, rgb: u32) {
-    target.buf.fill(rgb);
+fn clear(target: &mut Target, ground: &Laid) {
+    for (i, row) in target.buf.chunks_exact_mut(target.w).take(target.h).enumerate() {
+        ground.line(target.y0 + i, 0, row);
+    }
 }
 
-pub fn paint(target: &mut Target, textures: &Textures, prims: &[ClippedPrimitive], ppp: f32) {
+fn paint(target: &mut Target, ground: &Laid, textures: &Textures, prims: &[ClippedPrimitive], ppp: f32) {
     for p in prims {
         let Primitive::Mesh(mesh) = &p.primitive else { continue };
-        let Some(tex) = textures.map.get(&mesh.texture_id) else { continue };
+        let hole = mesh.texture_id == HOLE;
+        let Some(tex) = textures.map.get(if hole { &TextureId::Managed(0) } else { &mesh.texture_id }) else { continue };
         let clip = [
             ((p.clip_rect.min.x * ppp).round().max(0.0) as usize).min(target.w),
             ((p.clip_rect.min.y * ppp).round().max(0.0) as usize).clamp(target.y0, target.y0 + target.h),
@@ -326,7 +364,7 @@ pub fn paint(target: &mut Target, textures: &Textures, prims: &[ClippedPrimitive
         if clip[0] >= clip[2] || clip[1] >= clip[3] {
             continue;
         }
-        draw_mesh(target, tex, mesh, ppp, clip);
+        draw_mesh(target, tex, mesh, ppp, clip, hole.then_some(ground));
     }
 }
 
@@ -406,10 +444,12 @@ fn draw_glyph(t: &mut Target, tex: &Texture, mesh: &Mesh, q: &[u32], ppp: f32, c
     true
 }
 
-fn draw_mesh(t: &mut Target, tex: &Texture, mesh: &Mesh, ppp: f32, clip: [usize; 4]) {
+/// `ground`: the mesh is a hole, and that's what is seen through it.
+fn draw_mesh(t: &mut Target, tex: &Texture, mesh: &Mesh, ppp: f32, clip: [usize; 4], ground: Option<&Laid>) {
     let mut skip = 0;
+    let mut behind = vec![];
     // the picture the triangle belongs to, in the size it has here
-    let mut pics = if mesh.texture_id == TextureId::default() { vec![] } else { pictures(mesh, ppp) }.into_iter();
+    let mut pics = if mesh.texture_id == TextureId::default() || ground.is_some() { vec![] } else { pictures(mesh, ppp) }.into_iter();
     let (mut left, mut pic) = (0, None::<(Place, &[[u8; 4]])>);
     for (k, tri) in mesh.indices.chunks_exact(3).enumerate() {
         if left == 0 {
@@ -427,7 +467,7 @@ fn draw_mesh(t: &mut Target, tex: &Texture, mesh: &Mesh, ppp: f32, clip: [usize;
             skip -= 1;
             continue;
         }
-        if let Some(q) = mesh.indices.get(k * 3..k * 3 + 6) {
+        if let Some(q) = mesh.indices.get(k * 3..k * 3 + 6).filter(|_| ground.is_none()) {
             if draw_glyph(t, tex, mesh, q, ppp, clip) {
                 skip = 1;
                 continue;
@@ -521,14 +561,32 @@ fn draw_mesh(t: &mut Target, tex: &Texture, mesh: &Mesh, ppp: f32, clip: [usize;
             // Triangles are convex: find the exact span ends, then fill without per-pixel tests.
             let Some(first) = (x0..x1).find(|&x| inside(x)) else { continue };
             let last = (first..x1).rev().find(|&x| inside(x)).unwrap_or(first);
+            if let Some(g) = ground {
+                let span = &mut t.buf[row + first..=row + last];
+                if solid_px.is_some_and(|s| s[3] == 255) {
+                    g.line(y, first, span);
+                    continue;
+                }
+                behind.resize(span.len(), 0);
+                g.line(y, first, &mut behind);
+                for (i, (d, s)) in span.iter_mut().zip(&behind).enumerate() {
+                    let a = solid_px.map_or_else(
+                        || {
+                            let (w0, w1, w2) = weights(first + i);
+                            ((a.c[3] as f64 * w0 + b.c[3] as f64 * w1 + c.c[3] as f64 * w2) * inv_area + 0.5) as u8
+                        },
+                        |s| s[3],
+                    );
+                    *d = blend(*d, [mul((s >> 16) as u8, a), mul((s >> 8) as u8, a), mul(*s as u8, a), a]);
+                }
+                continue;
+            }
             if let Some(s) = solid_px {
                 let span = &mut t.buf[row + first..=row + last];
                 if s[3] == 255 {
                     span.fill((s[0] as u32) << 16 | (s[1] as u32) << 8 | s[2] as u32);
                 } else {
-                    for d in span {
-                        *d = blend(*d, s);
-                    }
+                    veil(span, s);
                 }
                 continue;
             }
@@ -581,9 +639,20 @@ mod tests {
         let mut t = Tessellator::new(1.0, TessellationOptions::default(), [1, 1], vec![]);
         let prims = t.tessellate_shapes(vec![ClippedShape { clip_rect: clip, shape, transform_after_tessellation: Default::default() }]);
         let mut buf = vec![0u32; 400];
-        let mut target = Target { buf: &mut buf, w: 20, h: 20, y0: 0 };
-        paint(&mut target, &tex, &prims, 1.0);
+        paint_frame(&mut buf, 20, 20, Ground::default(), &mut tex, &prims, 1.0);
         buf
+    }
+
+    #[test]
+    fn a_veil_is_many_blended_pixels() {
+        let all: Vec<u32> = (0..256u32).map(|v| v << 16 | (255 - v) << 8 | (v * 7 % 256)).collect();
+        for a in 0..=255u8 {
+            for s in [[a, a / 2, 0, a], [0, 0, 0, a], [a / 3, a, a / 5, a], [40, 200, 9, a]] {
+                let mut many = all.clone();
+                veil(&mut many, s);
+                assert!(all.iter().zip(&many).all(|(d, m)| blend(*d, s) == *m), "{s:?}");
+            }
+        }
     }
 
     /// Every whole pixel of a rounded box is filled, wherever it is (its corners are made of
@@ -601,7 +670,7 @@ mod tests {
             let prims = t.tessellate_shapes(vec![ClippedShape { clip_rect: Rect::EVERYTHING, shape: Shape::rect_filled(r, radius, Color32::WHITE), transform_after_tessellation: Default::default() }]);
             let mut buf = vec![0u32; w * h];
             let start = std::time::Instant::now();
-            paint(&mut Target { buf: &mut buf, w, h, y0: 0 }, &tex, &prims, 1.0);
+            paint(&mut Target { buf: &mut buf, w, h, y0: 0 }, &Laid::new(Ground::default(), w, h, 1.0), &tex, &prims, 1.0);
             took += start.elapsed();
             for y in r.top() as usize..r.bottom() as usize {
                 for x in r.left() as usize..(r.right() as usize).min(w) {
@@ -632,7 +701,7 @@ mod tests {
         let prims = t.tessellate_shapes(vec![of(shape), of(twice)]);
         let (bw, bh) = (460, 400);
         let mut buf = vec![0u32; bw * bh];
-        paint_frame(&mut buf, bw, bh, 0, &mut tex, &prims, ppp);
+        paint_frame(&mut buf, bw, bh, Ground::default(), &mut tex, &prims, ppp);
         assert_eq!(tex.map[&TextureId::Managed(7)].fits.iter().filter(|f| (f.w, f.h) != (w, h)).count(), tex.map[&TextureId::Managed(7)].fits.len());
         (buf, bw)
     }

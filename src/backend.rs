@@ -41,7 +41,6 @@ struct Runner<A: App, F: FnOnce(&egui::Context) -> A> {
     gfx: Option<Gfx>,
     textures: Textures,
     next_repaint: Option<Instant>,
-    clear_color: u32,
     script: Option<Script>,
 }
 
@@ -229,7 +228,6 @@ pub fn run<A: App, F: FnOnce(&egui::Context) -> A>(builder: ViewportBuilder, mak
         gfx: None,
         textures: Textures::default(),
         next_repaint: None,
-        clear_color: 0,
         script: Script::from_env(),
     };
     event_loop.run_app(&mut runner).map_err(|e| e.to_string())
@@ -289,7 +287,7 @@ impl<A: App, F: FnOnce(&egui::Context) -> A> Runner<A, F> {
             tess_time = tt.elapsed();
             if gfx.surface.resize(w, h).is_ok() {
                 if let Ok(mut buf) = gfx.surface.buffer_mut() {
-                    raster::paint_frame(&mut buf, size.width as usize, size.height as usize, self.clear_color, &mut self.textures, &prims, full.pixels_per_point);
+                    raster::paint_frame(&mut buf, size.width as usize, size.height as usize, crate::ground::Ground::of(&self.ctx), &mut self.textures, &prims, full.pixels_per_point);
                     let _ = buf.present();
                 }
             }

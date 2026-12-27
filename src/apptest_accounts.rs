@@ -1,11 +1,15 @@
 //! Several accounts against the stand-in (see apptest.rs), one mailbox each: the combined inbox,
 //! switching, writing from another address, and an account that's signed out.
 
-use crate::app::{Act, Popup};
-use crate::apptest::{Desk, mails, starting, two_accounts};
+use crate::app::{Act, App, Page, Popup};
+use crate::apptest::{Desk, SPEED, account, mails, starting, two_accounts};
+use crate::backend::App as _;
+use crate::config::Settings;
+use crate::drive::Win;
 use crate::fake::{Fake, State};
 use crate::mail::Folder;
 use crate::model::*;
+use crate::theme::icon;
 use egui::pos2;
 
 /// Where the second account's picture is at the top right.
@@ -107,6 +111,361 @@ fn all_inboxes() {
     d.w.run(0.3);
     d.calm();
     assert_eq!(d.rows().len(), 9);
+}
+
+/// A click on the app's name goes to the inbox one was in last, from wherever one is.
+#[test]
+fn the_name_goes_to_the_last_inbox() {
+    let (mut d, g2) = two_accounts("name", |s| mails(s, 4), work, |_| {});
+    let (both, sent) = (Folder::Unified(String::new()), Folder::Label(SENT.into()));
+    let (me, other) = (d.me.clone(), d.app().accts[1].info.email.clone());
+    let at = |d: &Desk| (d.app().folder.clone(), d.app().me(), d.app().open.is_none() && d.app().page == Page::Mail);
+    let all = |d: &Desk| at(d) == (both.clone(), me.clone(), true) && d.rows().len() == 8;
+    // at first that's All Mail
+    d.go(sent.clone());
+    d.name();
+    assert_eq!(at(&d), (Folder::All, me.clone(), true));
+    // from a conversation of the other account
+    d.w.tap("All inboxes");
+    d.w.run(0.3);
+    d.calm();
+    d.open("Work 1");
+    assert_eq!(d.app().me(), other);
+    d.w.shot("name-before");
+    d.name();
+    d.w.shot("name-after");
+    assert!(all(&d), "{:?} {:?}", at(&d), d.rows());
+    // from another folder, the settings, a search in both and one in one of them
+    d.go(sent.clone());
+    d.name();
+    assert!(all(&d));
+    d.w.app.acts.push(Act::Settings);
+    d.w.run(0.5);
+    d.name();
+    assert!(all(&d));
+    d.w.press('/');
+    d.w.write("from:c3@work.com\n");
+    d.w.run(0.3);
+    d.calm();
+    assert_eq!(d.rows(), ["Work 3"]);
+    d.name();
+    assert!(all(&d) && d.app().search.is_empty());
+    d.go(sent.clone());
+    d.w.press('/');
+    d.w.write("Subject\n");
+    d.w.run(0.3);
+    d.calm();
+    assert!(matches!(&d.app().folder, Folder::Search(_)), "{:?}", d.app().folder);
+    // (out of that with the ×: All Mail is there then, but nobody went to it)
+    let x = d.w.seen().into_iter().find(|t| t.0 == icon::CLOSE && t.1.top() < 60.0).expect("a ×").1.center();
+    d.w.click(x);
+    d.w.run(0.3);
+    d.calm();
+    assert_eq!(at(&d), (Folder::All, me.clone(), true));
+    d.name();
+    assert!(all(&d));
+    // a notification, and "View message", show a conversation in its own account (and after that
+    // one's back in the first one)
+    let thread = g2.now().mail.iter().find(|m| m.read().subject == "Work 2").unwrap().thread.clone();
+    d.w.app.asked_for(&other, &thread);
+    d.w.until_seen(10.0, "Work text 2.");
+    d.calm();
+    d.w.key("Escape");
+    d.w.run(0.3);
+    d.calm();
+    assert_eq!(at(&d), (Folder::All, other.clone(), true));
+    d.name();
+    assert!(all(&d) && d.app().s.active == me);
+    let id = d.w.app.toast("Message sent.", None);
+    d.w.app.toasts.iter_mut().find(|t| t.id == id).unwrap().view = Some((other.clone(), thread.clone()));
+    d.w.run(0.3);
+    d.w.tap("View message");
+    d.w.until_seen(10.0, "Work text 2.");
+    d.calm();
+    assert_eq!((d.app().folder.clone(), d.app().me()), (Folder::All, other.clone()));
+    d.name();
+    assert!(all(&d));
+    // the other account's own inboxes, once one goes there
+    d.w.key("ctrl+2");
+    d.w.run(0.3);
+    d.calm();
+    d.go(sent.clone());
+    d.name();
+    assert_eq!(at(&d), (Folder::All, other.clone(), true));
+    d.go(Folder::Inbox);
+    d.go(sent.clone());
+    d.name();
+    assert_eq!((at(&d), d.rows().len()), ((Folder::Inbox, other.clone(), true), 4));
+    // (also from what a notification of the first one shows)
+    let first = d.g.now().mail.iter().find(|m| m.read().subject == "Subject 2").unwrap().thread.clone();
+    d.w.app.asked_for(&me, &first);
+    d.w.until_seen(10.0, "Text of mail 2.");
+    d.calm();
+    assert_eq!(d.app().me(), me);
+    d.name();
+    assert_eq!((at(&d), d.rows().len()), ((Folder::Inbox, other.clone(), true), 4));
+    // back to both with the mouse's button or Alt+left
+    d.w.tap("All inboxes");
+    d.w.run(0.3);
+    d.calm();
+    d.w.key("ctrl+1");
+    d.w.run(0.3);
+    d.calm();
+    d.w.key("alt+ArrowLeft");
+    d.w.run(0.3);
+    d.calm();
+    d.go(sent.clone());
+    d.name();
+    assert_eq!((at(&d).0, d.rows().len()), (both.clone(), 8));
+    // with one account left there's nothing to combine
+    d.w.app.acts.push(Act::SignOutNow(1));
+    d.w.run(0.4);
+    d.calm();
+    d.go(sent);
+    d.name();
+    assert_eq!((at(&d), d.rows().len()), ((Folder::All, me, true), 4));
+}
+
+/// The app starts with the inbox one was in last.
+#[test]
+fn starts_with_the_last_inbox() {
+    let both = Folder::Unified(String::new());
+    let kept = Settings { last_inbox: both.clone(), ..Default::default() };
+    let text = serde_json::to_string(&kept).unwrap();
+    assert!(text.contains(r#""last_inbox":{"Unified":""}"#), "{text}");
+    let kept: Settings = serde_json::from_str(&text).unwrap();
+    let begin = |name: &str, set: &dyn Fn(&mut Settings)| two_accounts(name, |s| mails(s, 3), work, set).0;
+    let mut d = begin("start-both", &|s| s.last_inbox = kept.last_inbox.clone());
+    assert_eq!((&d.app().folder, d.app().me() == d.me, d.rows().len()), (&both, true, 7));
+    d.w.shot("starts-with-both");
+    // (nothing was asked for that isn't on screen)
+    assert!(!d.g.now().log.iter().any(|l| l.contains("threads?") && !l.contains("INBOX")), "{:#?}", d.g.now().log);
+    // new mail comes in by itself from there on
+    d.g.now().mail_from("Boss <boss@x.com>", "Urgent", "now", None, &["INBOX", "UNREAD"], 0);
+    d.w.until_seen(10.0, "Urgent");
+    // an account's inbox: of the account it was
+    let d = begin("start-inbox", &|s| (s.last_inbox, s.active) = (Folder::Inbox, s.accounts[1].email.clone()));
+    assert_eq!((&d.app().folder, d.app().me().as_str(), d.rows().len()), (&Folder::Inbox, "work.start-inbox@gmail.com", 4));
+    // always All Mail, if that's wanted
+    let d = begin("start-mail", &|s| (s.last_inbox, s.start_in_last) = (both.clone(), false));
+    assert_eq!((&d.app().folder, d.rows().len()), (&Folder::All, 3));
+}
+
+/// ... and a notification that starts it still shows its conversation.
+#[test]
+fn starts_for_a_notification() {
+    let both = Folder::Unified(String::new());
+    let (mut d, g2) = two_accounts("startclick", |s| mails(s, 3), work, |s| s.last_inbox = both.clone());
+    let (me, other) = (d.me.clone(), d.app().accts[1].info.email.clone());
+    let of = |g: &Fake, subject: &str| g.now().mail.iter().find(|m| m.read().subject == subject).unwrap().thread.clone();
+    for (acct, thread, text, behind) in [(&me, of(&d.g, "Subject 1"), "Text of mail 1.", &both), (&other, of(&g2, "Work 2"), "Work text 2.", &Folder::All)] {
+        d.w.app.on_exit();
+        let (s, store) = (d.w.app.s.clone(), d.w.app.store.clone());
+        let accts = vec![account(&d.g, &me), account(&g2, &other)];
+        d.w = Win::new(SPEED, |ctx| {
+            let mut app = App::with(ctx, s, None, accts, store);
+            app.asked_for(acct, &thread);
+            app
+        });
+        d.w.until_seen(10.0, text);
+        d.calm();
+        assert_eq!((&d.app().folder, &d.app().me(), d.app().open.as_ref()), (behind, acct, Some(&thread)));
+        d.name();
+        assert_eq!((&d.app().folder, &d.app().me(), d.rows().len()), (&both, &me, 7));
+    }
+}
+
+/// What the combined inbox had last time is there at once, and then what has come since.
+#[test]
+fn both_at_once_the_next_time() {
+    let both = Folder::Unified(String::new());
+    let (mut d, g2) = two_accounts("again", |s| mails(s, 30), work, |s| (s.last_inbox, s.page_size) = (both.clone(), 10));
+    let was = d.rows();
+    assert_eq!((was.len(), was[0].as_str(), was[1].as_str(), d.app().merged.next.is_some()), (10, "Subject 0", "Work 0", true));
+    let (me, other) = (d.me.clone(), d.app().accts[1].info.email.clone());
+    let again = |d: &mut Desk| {
+        d.w.app.on_exit();
+        let (s, store) = (d.w.app.s.clone(), d.w.app.store.clone());
+        let mut accts = vec![account(&d.g, &me), account(&g2, &other)];
+        accts.iter_mut().for_each(|a| crate::mail::load_cache(a, s.rows()));
+        d.g.now().log.clear();
+        // (a single frame: no answer is here yet)
+        d.w = Win::new(SPEED, |ctx| App::with(ctx, s, None, accts, store));
+    };
+    again(&mut d);
+    assert_eq!((d.rows(), d.app().merged.loading, d.app().merged.next.is_some()), (was.clone(), true, true));
+    assert!(d.w.sees("Subject 0") && d.w.sees("Work 0"), "{:?}", d.w.texts());
+    d.calm();
+    assert_eq!(d.rows(), was);
+    // nothing has changed: no row was asked for again
+    let asked: Vec<String> = d.g.now().log.iter().filter(|l| l.contains("format=metadata")).cloned().collect();
+    assert!(asked.is_empty(), "{asked:#?}");
+    // more than a page of mail comes while it's closed, and one is gone: no gap, nothing twice
+    d.w.app.on_exit();
+    for k in 0..14i64 {
+        let m = d.g.now().mail_from("New <new@x.com>", &format!("New {k}"), "new", None, &["INBOX", "UNREAD"], 0);
+        d.g.now().mail.iter_mut().find(|x| x.id == m.id).unwrap().date -= k * 1000;
+    }
+    let gone = g2.now().mail.iter().find(|m| m.read().subject == "Work 0").unwrap().id.clone();
+    g2.now().relabel(&gone, &["TRASH"], &["INBOX"]);
+    again(&mut d);
+    assert_eq!(d.rows(), was);
+    d.calm();
+    let news = |r: std::ops::Range<usize>| r.map(|k| format!("New {k}")).collect::<Vec<_>>();
+    assert_eq!(d.rows(), news(0..10));
+    d.w.app.acts.push(Act::Page(1));
+    d.w.run(0.3);
+    d.calm();
+    let mut second = news(10..14);
+    second.extend(["Subject 0", "Subject 1", "Work 1", "Subject 2", "Work 2", "Subject 3"].map(String::from));
+    assert_eq!(d.rows(), second);
+    // All Mail, too, begins with what's known, though it wasn't looked at for long
+    d.w.app.s.start_in_last = false;
+    again(&mut d);
+    assert_eq!((&d.app().folder, d.rows()), (&Folder::All, news(0..10)));
+    d.calm();
+    assert_eq!(d.rows(), news(0..10));
+}
+
+/// With a conversation of the other account open in the combined inbox, what's at the left is that
+/// account's, and a click there stays in it. The combined inbox is the first one's all the time.
+#[test]
+fn at_the_left_of_an_open_mail() {
+    let both = Folder::Unified(String::new());
+    // (a label with the same id in each: they have nothing to do with each other)
+    let first = |s: &mut State| {
+        mails(s, 4);
+        s.labels.push(serde_json::json!({ "id": "Label_9", "name": "Family", "type": "user" }));
+        s.mail.iter_mut().filter(|m| m.id.ends_with('3')).for_each(|m| m.labels.push("Label_9".into()));
+    };
+    let second = |s: &mut State| {
+        work(s);
+        let some: Vec<String> = s.mail.iter().filter(|m| ["Work 1", "Work 2"].contains(&m.read().subject.as_str())).map(|m| m.id.clone()).collect();
+        s.mail.iter_mut().filter(|m| some.contains(&m.id)).for_each(|m| m.labels.push("Label_9".into()));
+        s.mail_from("Dana <x@x.com>", "Sent from work", "x", None, &["SENT"], 9);
+    };
+    let (mut d, _g2) = two_accounts("left", first, second, |s| s.last_inbox = both.clone());
+    let (me, other) = (d.me.clone(), d.app().accts[1].info.email.clone());
+    let label = Folder::Label("Label_9".into());
+    // (at the left, or in the open mail's subject line)
+    let tap = |d: &mut Desk, name: &str, left: bool| {
+        let all = d.w.seen();
+        let r = all.iter().find(|t| t.0 == name && (t.1.left() < 256.0) == left).unwrap_or_else(|| panic!("no {name:?}: {:?}", d.w.texts())).1;
+        d.w.click(r.center());
+        d.w.run(0.3);
+        d.calm();
+    };
+    // whose labels are there
+    let labels_of = |d: &Desk| {
+        let at_left = |name: &str| d.w.seen().iter().any(|t| t.0 == name && t.1.left() < 256.0);
+        match (at_left("Family"), at_left("Clients")) {
+            (true, false) => me.clone(),
+            (false, true) => other.clone(),
+            _ => panic!("{:?}", d.w.texts()),
+        }
+    };
+    let is = |d: &Desk, f: &Folder, who: &str| {
+        assert_eq!(labels_of(d), who);
+        assert_eq!((&d.app().folder, d.app().me().as_str(), d.app().open.is_none()), (f, who, true));
+        // (nobody moved for good)
+        assert_eq!((d.app().accts[d.app().home_cur].info.email.as_str(), &d.app().s.active, &d.app().s.last_inbox), (me.as_str(), &me, &both));
+    };
+    is(&d, &both, &me);
+    // its label, at the left and at its subject
+    for left in [true, false] {
+        d.open("Work 1");
+        assert_eq!((d.app().me(), labels_of(&d)), (other.clone(), other.clone()));
+        tap(&mut d, "Clients", left);
+        is(&d, &label, &other);
+        assert_eq!(d.rows(), ["Work 1", "Work 2"]);
+        d.w.shot("left-label");
+        d.name();
+        is(&d, &both, &me);
+        assert_eq!(d.rows().len(), 8);
+    }
+    // any other folder, by mouse and by keyboard, and on from there
+    d.open("Work 1");
+    tap(&mut d, "Sent", true);
+    is(&d, &Folder::Label(SENT.into()), &other);
+    assert_eq!(d.rows(), ["Sent from work"]);
+    tap(&mut d, "Starred", true);
+    is(&d, &Folder::Label(STARRED.into()), &other);
+    tap(&mut d, "All inboxes", true);
+    is(&d, &both, &me);
+    d.open("Work 1");
+    d.w.press('g');
+    d.w.press('t');
+    d.w.run(0.3);
+    d.calm();
+    is(&d, &Folder::Label(SENT.into()), &other);
+    // a new message from there is the other one's, one from the combined inbox the first one's
+    d.w.press('c');
+    d.w.run(0.6);
+    assert_eq!(d.app().composes[0].from.email, other);
+    d.w.key("Escape");
+    d.w.run(0.6);
+    d.name();
+    d.w.press('c');
+    d.w.run(0.6);
+    assert_eq!(d.app().composes[0].from.email, me);
+    d.w.key("Escape");
+    d.w.run(0.6);
+    // back and forward through all that
+    d.open("Work 2");
+    let open = d.app().open.clone();
+    tap(&mut d, "Clients", true);
+    d.w.key("alt+ArrowLeft");
+    d.w.run(0.3);
+    d.calm();
+    assert_eq!((&d.app().folder, &d.app().open, d.app().me()), (&both, &open, other.clone()));
+    d.w.key("alt+ArrowLeft");
+    d.w.run(0.3);
+    d.calm();
+    is(&d, &both, &me);
+    d.w.key("alt+ArrowRight");
+    d.w.key("alt+ArrowRight");
+    d.w.run(0.3);
+    d.calm();
+    is(&d, &label, &other);
+    d.name();
+    is(&d, &both, &me);
+    // "Manage labels" are the other one's, too, until the settings are left
+    d.open("Work 1");
+    tap(&mut d, "More", true);
+    tap(&mut d, "Manage labels", true);
+    assert!(d.app().page == Page::Settings && d.app().me() == other && !d.w.sees("Family"), "{:?}", d.w.texts());
+    assert_eq!(d.w.texts().iter().filter(|t| *t == "Clients").count(), 2, "at the left and in the list of labels: {:?}", d.w.texts());
+    d.w.shot("left-manage");
+    d.w.key("Escape");
+    d.w.run(0.3);
+    d.calm();
+    assert!(d.app().page == Page::Mail);
+    is(&d, &both, &me);
+    // its inbox: that's where one is then
+    d.open("Work 1");
+    tap(&mut d, "Inbox", true);
+    assert_eq!((&d.app().folder, d.app().me(), d.rows().len()), (&Folder::Inbox, other.clone(), 4));
+    d.go(Folder::Label(SENT.into()));
+    d.name();
+    assert_eq!((&d.app().folder, d.app().me(), &d.app().s.active), (&Folder::Inbox, other.clone(), &other));
+    tap(&mut d, "All inboxes", true);
+    assert_eq!((&d.app().folder, d.app().me()), (&both, other));
+}
+
+/// Signing out of either account while a conversation of the other one is open.
+#[test]
+fn signed_out_of_the_first_one() {
+    let both = Folder::Unified(String::new());
+    for first in [true, false] {
+        let (mut d, _g2) = two_accounts(if first { "gone1" } else { "gone2" }, |s| mails(s, 3), work, |s| s.last_inbox = both.clone());
+        let (me, other) = (d.me.clone(), d.app().accts[1].info.email.clone());
+        d.open("Work 1");
+        d.w.app.acts.push(Act::SignOutNow(!first as usize));
+        d.w.run(0.4);
+        d.calm();
+        let (left, rows) = if first { (&other, 4) } else { (&me, 3) };
+        assert_eq!((&d.app().folder, &d.app().me(), &d.app().s.active, d.app().home_cur, d.rows().len()), (&Folder::All, left, left, 0, rows));
+    }
 }
 
 /// A long combined inbox: page after page, each mailbox's mail where its date puts it.
